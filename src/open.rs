@@ -7,7 +7,7 @@ use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::source::{SourceDocument, SourceError, parse};
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, ensure_plaintext_protected};
 
 mod plan;
 
@@ -39,13 +39,16 @@ pub(crate) fn open(
 ) -> Result<Vec<OpenReport>> {
     let entries = workspace.entries(paths, profile)?;
     let _lock = workspace.lock()?;
+    let unprotected = workspace.unprotected_plaintext(&entries)?;
     let identities = workspace.identities();
     let store = workspace.baseline_store();
     Ok(entries
         .into_iter()
         .map(|entry| OpenReport {
             path: entry.path().clone(),
-            result: open_entry(workspace, identities.as_deref(), store.as_ref(), &entry),
+            result: ensure_plaintext_protected(&unprotected, entry.path()).and_then(|()| {
+                open_entry(workspace, identities.as_deref(), store.as_ref(), &entry)
+            }),
         })
         .collect())
 }
@@ -95,7 +98,16 @@ fn open_entry(
         })?),
     };
     let baseline = store.and_then(|store| store.load(path));
-    let outcome = plan_open(local.as_ref(), &remote, baseline.as_ref());
+    let base_document = baseline
+        .as_ref()
+        .and_then(BaselineRecord::base_envelope)
+        .and_then(|bytes| crypto::decrypt_source(identities, bytes, entry.format()).ok());
+    let outcome = plan_open(
+        local.as_ref(),
+        &remote,
+        baseline.as_ref(),
+        base_document.as_ref(),
+    );
     let final_document = match &outcome.document {
         Some(document) => {
             let (bytes, written) = document.render_verified().map_err(|error| {
@@ -109,18 +121,16 @@ fn open_entry(
         }
         None => None,
     };
+    // The baseline always records the ciphertext content this open merged
+    // from, never the merged plaintext: local changes that are not sealed yet
+    // must keep showing as local edits, and a later seal may only proceed
+    // while the ciphertext still holds exactly this content. Reported
+    // conflicts keep the local side by contract, so they are recorded too.
+    if let Some(store) = store {
+        record_baseline(store, entry, &remote, &envelope)?;
+    }
     if !outcome.conflicts.is_empty() {
         return Ok(OpenOutcome::Conflicts(outcome.conflicts));
-    }
-    if let Some(store) = store {
-        let synced = match (&final_document, &local) {
-            (Some(document), _) => Some(document),
-            (None, Some(local)) => Some(local),
-            (None, None) => None,
-        };
-        if let Some(synced) = synced {
-            record_baseline(store, entry, synced, &envelope)?;
-        }
     }
     Ok(match final_document {
         Some(_) => OpenOutcome::Opened,

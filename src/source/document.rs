@@ -441,6 +441,8 @@ impl Default for JsonIndent {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FormatLayout {
     Dotenv {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        leading_comments: Vec<String>,
         entries: Vec<DotenvLayout>,
         trailing_comments: Vec<String>,
     },
@@ -463,10 +465,12 @@ impl fmt::Debug for FormatLayout {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Dotenv {
+                leading_comments,
                 entries,
                 trailing_comments,
             } => formatter
                 .debug_struct("Dotenv")
+                .field("leading_comment_count", &leading_comments.len())
                 .field("entries", entries)
                 .field("trailing_comment_count", &trailing_comments.len())
                 .finish(),
@@ -514,9 +518,13 @@ impl Drop for Layout {
     fn drop(&mut self) {
         match &mut self.format {
             FormatLayout::Dotenv {
+                leading_comments,
                 entries,
                 trailing_comments,
             } => {
+                for comment in leading_comments {
+                    comment.zeroize();
+                }
                 for comment in trailing_comments {
                     comment.zeroize();
                 }
@@ -552,6 +560,7 @@ impl Layout {
     ) -> Self {
         let format = match format {
             SourceFormat::Dotenv => FormatLayout::Dotenv {
+                leading_comments: Vec::new(),
                 entries: Vec::new(),
                 trailing_comments: Vec::new(),
             },
@@ -582,6 +591,24 @@ impl Layout {
         &self.format
     }
 
+    pub(crate) fn set_leading_comments(&mut self, comments: Vec<String>) {
+        if let FormatLayout::Dotenv {
+            leading_comments, ..
+        } = &mut self.format
+        {
+            *leading_comments = comments;
+        }
+    }
+
+    pub(crate) fn leading_comments(&self) -> &[String] {
+        match &self.format {
+            FormatLayout::Dotenv {
+                leading_comments, ..
+            } => leading_comments,
+            _ => &[],
+        }
+    }
+
     pub(crate) fn set_trailing_comments(&mut self, comments: Vec<String>) {
         if let FormatLayout::Dotenv {
             trailing_comments, ..
@@ -606,6 +633,7 @@ impl Layout {
             other => {
                 if !new_entries.is_empty() {
                     *other = FormatLayout::Dotenv {
+                        leading_comments: Vec::new(),
                         entries: new_entries,
                         trailing_comments: Vec::new(),
                     };
@@ -686,18 +714,22 @@ impl Layout {
         let format = match (&base.format, &ours.format, &theirs.format) {
             (
                 FormatLayout::Dotenv {
+                    leading_comments: base_leading,
                     entries: base_entries,
                     trailing_comments: base_trailing,
                 },
                 FormatLayout::Dotenv {
+                    leading_comments: our_leading,
                     entries: our_entries,
                     trailing_comments: our_trailing,
                 },
                 FormatLayout::Dotenv {
+                    leading_comments: their_leading,
                     entries: their_entries,
                     trailing_comments: their_trailing,
                 },
             ) => FormatLayout::Dotenv {
+                leading_comments: merge_field(base_leading, our_leading, their_leading)?,
                 entries: merge_dotenv(base_entries, our_entries, their_entries)?,
                 trailing_comments: merge_field(base_trailing, our_trailing, their_trailing)?,
             },
@@ -1140,6 +1172,8 @@ fn nodes_data_eq(left: &Node, right: &Node) -> bool {
 pub enum SourceError {
     #[error("{format} input is not UTF-8")]
     NonUtf8 { format: SourceFormat },
+    #[error("{format} input starts with a UTF-8 BOM; remove the BOM before sealing")]
+    Utf8Bom { format: SourceFormat },
     #[error("invalid {format} document")]
     Parse {
         format: SourceFormat,

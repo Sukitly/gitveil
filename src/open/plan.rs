@@ -59,6 +59,7 @@ pub(super) fn plan_open(
     local: Option<&SourceDocument>,
     remote: &SourceDocument,
     baseline: Option<&BaselineRecord>,
+    base_document: Option<&SourceDocument>,
 ) -> OpenPlan {
     let Some(local) = local else {
         return OpenPlan {
@@ -69,7 +70,7 @@ pub(super) fn plan_open(
     let mut conflicts = Vec::new();
     let document = match (local.root(), remote.root()) {
         (Node::Mapping(_), Node::Mapping(_)) => {
-            merge_documents(local, remote, baseline, &mut conflicts)
+            merge_documents(local, remote, baseline, base_document, &mut conflicts)
         }
         _ => merge_whole_document(local, remote, baseline, &mut conflicts),
     };
@@ -102,6 +103,7 @@ fn merge_documents(
     local: &SourceDocument,
     remote: &SourceDocument,
     baseline: Option<&BaselineRecord>,
+    base_document: Option<&SourceDocument>,
     conflicts: &mut Vec<OpenConflict>,
 ) -> SourceDocument {
     let local_keys: Vec<String> = local
@@ -189,7 +191,14 @@ fn merge_documents(
     }
 
     let structural_diff = local_keys != remote_keys;
-    let residual = choose_residual_layout(local, remote, baseline, structural_diff, conflicts);
+    let residual = choose_residual_layout(
+        local,
+        remote,
+        baseline,
+        base_document,
+        structural_diff,
+        conflicts,
+    );
     let layout = assemble_layout(&merged, residual, local, remote);
     let raw_scalars = assemble_raw_scalars(&merged, local, remote);
     let root = Node::Mapping(
@@ -268,6 +277,7 @@ fn choose_residual_layout(
     local: &SourceDocument,
     remote: &SourceDocument,
     baseline: Option<&BaselineRecord>,
+    base_document: Option<&SourceDocument>,
     structural_diff: bool,
     conflicts: &mut Vec<OpenConflict>,
 ) -> Layout {
@@ -281,6 +291,17 @@ fn choose_residual_layout(
         }
     };
     if local_residual == remote_residual {
+        return full_for(local);
+    }
+    if let Some(base) = base_document
+        && local.layout().template().is_some()
+    {
+        if let Some(merged) =
+            Layout::merge_three_way(base.layout(), local.layout(), remote.layout())
+        {
+            return merged;
+        }
+        conflicts.push(OpenConflict::Layout);
         return full_for(local);
     }
     let Some(baseline) = baseline else {
@@ -395,7 +416,7 @@ mod tests {
     #[test]
     fn missing_local_file_materializes_the_remote_document() {
         let remote = document("# hello\nA=1\n");
-        let plan = plan_open(None, &remote, None);
+        let plan = plan_open(None, &remote, None, None);
         assert!(plan.conflicts.is_empty());
         assert_eq!(rendered(&plan), "# hello\nA=1\n");
     }
@@ -406,7 +427,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("A=local\nB=2\n");
         let remote = document("A=1\nB=2\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert!(plan.conflicts.is_empty());
         assert!(
             plan.document.is_none(),
@@ -420,7 +441,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("A=1\nB=2\n");
         let remote = document("A=remote\nB=2\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert!(plan.conflicts.is_empty());
         assert_eq!(rendered(&plan), "A=remote\nB=2\n");
     }
@@ -431,7 +452,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("A=local\n");
         let remote = document("A=remote\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert_eq!(plan.conflicts, vec![OpenConflict::Key("A".to_owned())]);
         assert!(plan.document.is_none());
     }
@@ -444,13 +465,13 @@ mod tests {
         // Local unchanged: deletion propagates.
         let local = document("A=1\nB=2\n");
         let remote = document("B=2\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert!(plan.conflicts.is_empty());
         assert_eq!(rendered(&plan), "B=2\n");
 
         // Local modified: deletion is a conflict and the value survives.
         let local = document("A=local\nB=2\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert_eq!(
             plan.conflicts,
             vec![OpenConflict::DeletedRemotely("A".to_owned())]
@@ -466,13 +487,13 @@ mod tests {
         // Remote unchanged: local deletion stands, nothing to write.
         let local = document("B=2\n");
         let remote = document("A=1\nB=2\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert!(plan.conflicts.is_empty());
         assert!(plan.document.is_none());
 
         // Remote modified the deleted key: conflict, deletion kept.
         let remote = document("A=remote\nB=2\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert_eq!(
             plan.conflicts,
             vec![OpenConflict::DeletedLocally("A".to_owned())]
@@ -486,7 +507,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("A=1\nC=3\nLOCAL=x\n");
         let remote = document("A=1\n# for B\nB=2\nC=3\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
         assert_eq!(rendered(&plan), "A=1\n# for B\nB=2\nC=3\nLOCAL=x\n");
     }
@@ -497,7 +518,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("A=1\n");
         let remote = document("NEW=first\nA=1\nTAIL=last\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert!(plan.conflicts.is_empty());
         // NEW has no preceding remote key, so it lands at the end; TAIL's
         // predecessor A exists, so it follows A.
@@ -510,7 +531,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("A=1\n");
         let remote = document("# production, do not touch\nA=1\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert!(plan.conflicts.is_empty());
         assert_eq!(rendered(&plan), "# production, do not touch\nA=1\n");
     }
@@ -521,7 +542,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("# local comment\nA=1\n");
         let remote = document("# remote comment\nA=1\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert_eq!(plan.conflicts, vec![OpenConflict::Key("A".to_owned())]);
         assert!(plan.document.is_none());
     }
@@ -532,7 +553,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("A=1\n# mine\nMINE=x\n");
         let remote = document("A=1\n# theirs\nTHEIRS=y\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
         assert_eq!(rendered(&plan), "A=1\n# theirs\nTHEIRS=y\n# mine\nMINE=x\n");
     }
@@ -543,7 +564,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("A=1\n# tail local\n");
         let remote = document("A=1\n# tail remote\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert_eq!(plan.conflicts, vec![OpenConflict::Layout]);
         assert!(plan.document.is_none());
     }
@@ -552,7 +573,7 @@ mod tests {
     fn conservative_mode_without_baseline_keeps_local_and_reports_disagreements() {
         let local = document("A=local\nONLY_LOCAL=x\n");
         let remote = document("A=remote\nNEW=y\n");
-        let plan = plan_open(Some(&local), &remote, None);
+        let plan = plan_open(Some(&local), &remote, None, None);
         assert_eq!(plan.conflicts, vec![OpenConflict::Key("A".to_owned())]);
         // NEW still syncs down after its remote predecessor A; ONLY_LOCAL
         // survives; A keeps the local value.
@@ -565,7 +586,7 @@ mod tests {
         let baseline = capture(&base);
         let local = document("A=local\nB=2\nC=3\n");
         let remote = document("A=remote\nB=remote\nC=3\nD=4\n");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert_eq!(plan.conflicts, vec![OpenConflict::Key("A".to_owned())]);
         assert_eq!(rendered(&plan), "A=local\nB=remote\nC=3\nD=4\n");
     }
@@ -576,7 +597,7 @@ mod tests {
         let baseline = capture(&base);
         let local = parse(SourceFormat::Json, b"[1, 2]").expect("local");
         let remote = parse(SourceFormat::Json, b"[1, 2, 3]").expect("remote");
-        let plan = plan_open(Some(&local), &remote, Some(&baseline));
+        let plan = plan_open(Some(&local), &remote, Some(&baseline), None);
         assert!(plan.conflicts.is_empty());
         assert_eq!(
             String::from_utf8(

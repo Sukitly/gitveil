@@ -8,7 +8,7 @@ use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::recipient::RecipientSetDiff;
 use crate::source::{SourceDocument, parse};
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, ensure_plaintext_protected};
 
 mod plan;
 
@@ -34,13 +34,16 @@ pub(crate) fn seal(
 ) -> Result<Vec<SealReport>> {
     let entries = workspace.entries(paths, profile)?;
     let _lock = workspace.lock()?;
+    let unprotected = workspace.unprotected_plaintext(&entries)?;
     let identities = workspace.identities();
     let store = workspace.baseline_store();
     Ok(entries
         .into_iter()
         .map(|entry| SealReport {
             path: entry.path().clone(),
-            result: seal_entry(workspace, identities.as_deref(), store.as_ref(), &entry),
+            result: ensure_plaintext_protected(&unprotected, entry.path()).and_then(|()| {
+                seal_entry(workspace, identities.as_deref(), store.as_ref(), &entry)
+            }),
         })
         .collect())
 }
@@ -135,6 +138,9 @@ fn seal_entry(
             return Ok(SealOutcome::Unchanged);
         }
         SealAction::EditExisting => {
+            if let Some(current) = &baseline_document {
+                ensure_ciphertext_synced(store, entry, current)?;
+            }
             crypto::edit_existing(baseline_ciphertext()?, &desired, identities)?
         }
     };
@@ -142,6 +148,43 @@ fn seal_entry(
     workspace.write_ciphertext(&cipher_path, &ciphertext)?;
     update_baseline(store, entry, &desired, &ciphertext)?;
     Ok(SealOutcome::Sealed)
+}
+
+/// Refuses to overwrite ciphertext content that this workspace never merged.
+///
+/// The baseline records the ciphertext content at the last `open`, `seal`,
+/// `resolve`, or authorization change. When the current ciphertext decrypts
+/// to different content (for example after `git pull`), sealing the local
+/// plaintext would silently revert those changes, so `open` must merge them
+/// first. Re-encryption alone (rotation, rewrap) leaves the content equal and
+/// does not block. Without any baseline the ciphertext state is unknown.
+fn ensure_ciphertext_synced(
+    store: Option<&BaselineStore>,
+    entry: &ResolvedManifestEntry<'_>,
+    current: &SourceDocument,
+) -> Result<()> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let path = entry.path();
+    let cipher_path = entry.ciphertext_path();
+    match store.load(path) {
+        Some(record) if record.diff_plain(current).is_empty() => Ok(()),
+        Some(_) => Err(GitveilError::new(
+            ErrorCategory::Conflict,
+            format!(
+                "{cipher_path} changed since this workspace last synchronized it; \
+                 run gitveil open to merge those changes, review, then seal"
+            ),
+        )),
+        None => Err(GitveilError::new(
+            ErrorCategory::Conflict,
+            format!(
+                "no synchronization baseline for {path}; run gitveil open first so \
+                 seal cannot overwrite ciphertext changes this workspace has not seen"
+            ),
+        )),
+    }
 }
 
 fn recipient_drift_error(
@@ -192,6 +235,16 @@ fn ensure_policy_ciphertexts_aligned(
                 drift.removed
             )));
         }
+    }
+    if let Some(trust) = workspace.trust_store()
+        && !trust.is_approved(entry.recipient_policy())
+    {
+        let policy = entry.recipient_policy().name();
+        return Err(GitveilError::configuration(format!(
+            "policy {policy} has not been approved on this machine for first-time encryption; \
+             editing .gitveilrc.json alone never grants access; inspect its recipients with \
+             `gitveil policy list` and run `gitveil policy trust {policy}`"
+        )));
     }
     Ok(())
 }

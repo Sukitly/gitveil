@@ -173,6 +173,12 @@ pub(super) enum PolicyCommand {
         #[arg(value_name = "POLICY")]
         name: String,
     },
+    /// Approve an existing policy's current recipients on this machine for first-time sealing
+    Trust {
+        /// Policy name to approve
+        #[arg(value_name = "POLICY")]
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -266,6 +266,22 @@ fn reconcile_table(
         return Err(SourceError::LayoutMismatch(path.clone()));
     };
 
+    // Preserve a file-level header comment (separated from the first key by a
+    // blank line) when removing the root table's first key, because
+    // `toml_edit` stores leading comments on that key's decor prefix.
+    let preserved_header = if path.segments().is_empty() {
+        table
+            .iter()
+            .next()
+            .filter(|(first_key, _)| !values.contains_key(*first_key))
+            .and_then(|(first_key, _)| table.key(first_key))
+            .and_then(|key| key.leaf_decor().prefix())
+            .and_then(|raw| raw.as_str())
+            .and_then(extract_header_prefix)
+    } else {
+        None
+    };
+
     // Remove keys that no longer exist in the target mapping.
     let to_remove: Vec<String> = table
         .iter()
@@ -293,7 +309,39 @@ fn reconcile_table(
         }
     }
 
+    if let Some(header) = preserved_header {
+        let first_key = table.iter().next().map(|(key, _)| key.to_owned());
+        if let Some(first_key) = first_key {
+            if let Some(mut key_mut) = table.key_mut(&first_key) {
+                let existing = key_mut
+                    .leaf_decor()
+                    .prefix()
+                    .and_then(|raw| raw.as_str())
+                    .unwrap_or("");
+                let combined = format!("{header}{existing}");
+                key_mut.leaf_decor_mut().set_prefix(combined);
+            }
+        } else {
+            table.decor_mut().set_prefix(header);
+        }
+    }
+
     Ok(())
+}
+
+/// Extracts the leading file-header block (up through the last blank line)
+/// from a root key's decor prefix. Comments directly adjacent to the key with
+/// no separating blank line travel with the key and return `None`.
+fn extract_header_prefix(prefix: &str) -> Option<String> {
+    let mut last_blank_end = None;
+    let mut offset = 0;
+    for line in prefix.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim().is_empty() {
+            last_blank_end = Some(offset);
+        }
+    }
+    last_blank_end.map(|end| prefix[..end].to_owned())
 }
 
 fn reconcile_item(

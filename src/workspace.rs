@@ -6,6 +6,7 @@
 //! workspace still works with an ephemeral runtime and no persistent
 //! baseline (conservative mode).
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,12 +14,13 @@ use std::time::Duration;
 use crate::baseline::BaselineStore;
 use crate::confine;
 use crate::error::{ErrorCategory, GitveilError, Result};
-use crate::git::Repository;
+use crate::git::{IgnoreMatch, Repository};
 use crate::identity;
 use crate::manifest::{MANIFEST_FILE_NAME, Manifest, ManifestEntry, ResolvedManifestEntry};
 use crate::path::ManagedPath;
 use crate::profile::ProfileName;
 use crate::runtime::{OperationLock, PrivateRuntime, acquire_lock};
+use crate::trust::TrustStore;
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -162,6 +164,33 @@ impl Workspace {
         })
     }
 
+    /// Returns the selected plaintext paths that Git would track: paths no
+    /// ignore rule excludes, or paths already present in the index.
+    ///
+    /// Commands that read or write plaintext refuse these paths, so plaintext
+    /// is never materialized where `git add` would pick it up. Outside a Git
+    /// repository there is nothing to protect against.
+    pub(crate) fn unprotected_plaintext(
+        &self,
+        entries: &[ResolvedManifestEntry<'_>],
+    ) -> Result<HashSet<ManagedPath>> {
+        let Some(repository) = &self.repository else {
+            return Ok(HashSet::new());
+        };
+        let paths = entries
+            .iter()
+            .map(|entry| entry.path().clone())
+            .collect::<Vec<_>>();
+        let ignores = repository.ignore_matches(&paths)?;
+        let mut unprotected = repository.tracked_paths(&paths)?;
+        unprotected.extend(
+            paths
+                .into_iter()
+                .filter(|path| !ignores.get(path).is_some_and(IgnoreMatch::is_ignored)),
+        );
+        Ok(unprotected)
+    }
+
     /// Reads a workspace file directly through its confined descriptor; missing
     /// files yield `None`.
     pub(crate) fn read(&self, path: &ManagedPath) -> Result<Option<Vec<u8>>> {
@@ -185,6 +214,13 @@ impl Workspace {
             .map(|repository| BaselineStore::new(repository.runtime_path().join("state")))
     }
 
+    /// Local policy approval store; `None` outside a Git repository.
+    pub(crate) fn trust_store(&self) -> Option<TrustStore> {
+        self.repository
+            .as_ref()
+            .map(|repository| TrustStore::new(repository.runtime_path()))
+    }
+
     /// Loads post-quantum identities from the configured identity file.
     pub(crate) fn identities(&self) -> Result<Vec<age::pq::Identity>> {
         identity::load_identities(&self.current, None)
@@ -193,6 +229,21 @@ impl Workspace {
     pub(crate) fn lock(&self) -> Result<OperationLock> {
         acquire_lock(&self.runtime, LOCK_TIMEOUT)
     }
+}
+
+/// Fails closed for a plaintext path that Git would track.
+pub(crate) fn ensure_plaintext_protected(
+    unprotected: &HashSet<ManagedPath>,
+    path: &ManagedPath,
+) -> Result<()> {
+    if unprotected.contains(path) {
+        return Err(GitveilError::configuration(format!(
+            "{path} is not protected from Git (it is not ignored or it is tracked); \
+             run gitveil add {path} to restore the managed .gitignore rule, and \
+             git rm --cached -- {path} if it is tracked, then retry"
+        )));
+    }
+    Ok(())
 }
 
 /// Single source of the ciphertext write policy (mode `0644`, confinement,

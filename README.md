@@ -116,6 +116,7 @@ Manage named recipient policies without hand-editing `.gitveilrc.json`:
 gitveil policy list
 gitveil policy list --json
 gitveil policy add ops --recipient-file ops-recipients.txt
+gitveil policy trust ops
 gitveil policy remove ops
 ```
 
@@ -133,12 +134,13 @@ gitveil recipient remove fp:0123456789abcdef
 gitveil recipient rotate --policy team
 ```
 
-Editing `.gitveilrc.json` by hand grants nothing: an unnamed recipient is never wrapped, and residual drift keeps `seal` fail-closed until converged explicitly.
+Editing `.gitveilrc.json` by hand grants nothing: an unnamed recipient is never wrapped, residual drift keeps `seal` fail-closed until converged explicitly, and sealing a brand-new file requires that this machine approved the policy's exact recipient set (implicitly through `init`, `policy add`, or `recipient add/remove`, or explicitly via `gitveil policy trust <policy>` after inspecting `gitveil policy list`).
 
 ## Daily usage
 
 ```bash
-# Plaintext to adjacent ciphertext (preserves unchanged leaves byte-for-byte)
+# Plaintext to adjacent ciphertext (preserves unchanged leaves byte-for-byte;
+# refuses to overwrite pulled ciphertext changes until `gitveil open` merges them)
 gitveil seal
 gitveil seal --profile dev
 
@@ -191,7 +193,8 @@ See [`docs/envelope-v2.md`](docs/envelope-v2.md) for the complete cryptographic 
 - **Post-quantum only**: Hybrid `mlkem768x25519` (ML-KEM-768 + X25519 via HPKE/X-Wing) protects wrapped 256-bit DEKs against both classical elliptic-curve breaks and future quantum decryption. Legacy pure-X25519 keys are compiled out.
 - **Domain-separated AEAD & MAC**: `HKDF-SHA256` derives distinct `leaf_key` and `mac_key` subkeys; every scalar leaf and layout blob uses `XChaCha20-Poly1305` with 192-bit random nonces, length-prefixed path-bound AAD, and constant-time whole-envelope `HMAC-SHA256`.
 - **Zero plaintext or comment disclosure**: Secret values, private identities, data keys, and decrypted comments never enter argv, Git metadata, logs, `Debug` output, errors, reports, or baselines.
-- **Explicit authorization**: Data commands never extend access; `seal` fails closed on recipient drift and `resolve` narrows to the intersection of `ours` and policy.
+- **Explicit authorization**: Data commands never extend access; `seal` fails closed on recipient drift and requires local policy approval (`init`, `policy add`, `recipient add/remove`, or `policy trust`) before first-time encryption, while `resolve` narrows to the intersection of `ours` and policy.
+- **Plaintext protection**: `open`, `seal`, and `resolve` refuse managed plaintext paths that are tracked by Git or no longer excluded by `.gitignore`. `seal` also refuses to overwrite ciphertext changes pulled from another clone until `open` merges them.
 - **Confined filesystem I/O**: Descriptor-relative `NOFOLLOW` traversal prevents symlink and submodule escapes; atomic writes sync both file and parent directory; owner-only `0600`/`0700` permissions protect plaintext, identities, and `.git/gitveil/`.
 - **Read-only Git plumbing with deadlines**: Every Git subprocess runs read-only with an explicit timeout and kill/reap enforcement.
 

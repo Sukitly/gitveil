@@ -301,6 +301,20 @@ fn run_policy(current: &Path, command: PolicyCommand) -> Result<RunOutcome> {
             let removed = policy::remove(current, &name)?;
             println!("policy {removed}: removed");
         }
+        PolicyCommand::Trust { name } => {
+            let summary = policy::trust(current, &name)?;
+            let fps: Vec<&str> = summary
+                .recipients
+                .iter()
+                .map(|r| r.fingerprint.as_str())
+                .collect();
+            println!(
+                "policy {}: approved ({} recipient(s) [{}])",
+                summary.name,
+                summary.recipients.len(),
+                fps.join(", ")
+            );
+        }
     }
     Ok(RunOutcome::Success)
 }

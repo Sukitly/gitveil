@@ -64,7 +64,7 @@ pub(super) fn plan_merge(
                     merge_raw_scalars(base, ours, theirs, false),
                 );
                 match (ours_doc.generate(), theirs_doc.generate()) {
-                    (Ok(o), Ok(t)) => build_conflict_bytes(&o, &t, marker_size),
+                    (Ok(o), Ok(t)) if o != t => build_conflict_bytes(&o, &t, marker_size),
                     _ => build_conflict(ours, theirs, marker_size)?,
                 }
             };

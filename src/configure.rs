@@ -24,6 +24,7 @@ use crate::profile::ProfileName;
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy, PolicyName};
 use crate::runtime::{PrivateRuntime, acquire_lock};
 use crate::source;
+use crate::trust::TrustStore;
 
 use plan::{
     IgnoreRuleSnapshot, IgnoreState, RegistrationKind, RegistrationPlan, RegistrationRequest,
@@ -107,9 +108,11 @@ pub(crate) fn initialize(
     let recipient_count = recipients.len();
     let recipient_policy = AgeRecipientPolicy::new(policy.clone(), recipients)
         .map_err(|error| GitveilError::configuration(error.to_string()))?;
+    let approved_policy = recipient_policy.clone();
     let manifest = Manifest::initial(recipient_policy);
     let bytes = serialize_manifest(&manifest)?;
     write_atomic(root, &manifest_path, &bytes, DEFAULT_MODE, false)?;
+    TrustStore::new(repository.runtime_path()).approve(&approved_policy)?;
     Ok(InitOutcome {
         policy,
         recipient_count,

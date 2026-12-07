@@ -17,6 +17,14 @@ pub fn parse(format: SourceFormat, input: &[u8]) -> Result<SourceDocument, Sourc
     if has_conflict_markers(text) {
         return Err(SourceError::ConflictMarkers { format });
     }
+    if text.starts_with('\u{feff}')
+        && matches!(
+            format,
+            SourceFormat::Dotenv | SourceFormat::Json | SourceFormat::Toml
+        )
+    {
+        return Err(SourceError::Utf8Bom { format });
+    }
     match format {
         SourceFormat::Dotenv => dotenv::parse(text),
         SourceFormat::Json => json::parse(text),

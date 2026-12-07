@@ -173,7 +173,7 @@ fn corrupt_serialized_records_are_rejected() {
 fn records_with_a_corrupt_salt_are_rejected() {
     let with_salt = |salt: &str| {
         format!(
-            r#"{{"version":2,"salt":"{salt}","keys":{{}},"layout":"","cipher_units":{{}},"cipher_layout":""}}"#
+            r#"{{"version":3,"salt":"{salt}","keys":{{}},"layout":"","cipher_units":{{}},"cipher_layout":""}}"#
         )
     };
     assert!(

@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::baseline::{BaselineDiff, BaselineRecord, CipherSummary};
+use crate::crypto;
 use crate::envelope::{CiphertextEnvelope, ciphertext_has_conflict_markers};
 use crate::error::Result;
 use crate::manifest::ResolvedManifestEntry;
@@ -192,21 +193,37 @@ pub(crate) fn status(
         .transpose()?
         .unwrap_or_default();
     let store = workspace.baseline_store();
+    // Status stays keyless; an available identity only sharpens the remote
+    // side from "ciphertext tokens changed" to "content changed".
+    let identities = workspace.identities().ok();
+    let context = StatusContext {
+        workspace,
+        store: store.as_ref(),
+        identities: identities.as_deref(),
+        unmerged: &unmerged,
+    };
     Ok(entries
         .into_iter()
         .map(|entry| StatusReport {
             path: entry.path().clone(),
-            result: status_entry(workspace, store.as_ref(), &unmerged, &entry),
+            result: status_entry(&context, &entry),
         })
         .collect())
 }
 
+struct StatusContext<'a> {
+    workspace: &'a Workspace,
+    store: Option<&'a crate::baseline::BaselineStore>,
+    identities: Option<&'a [age::pq::Identity]>,
+    unmerged: &'a std::collections::HashSet<ManagedPath>,
+}
+
 fn status_entry(
-    workspace: &Workspace,
-    store: Option<&crate::baseline::BaselineStore>,
-    unmerged: &std::collections::HashSet<ManagedPath>,
+    context: &StatusContext<'_>,
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<PairStatus> {
+    let workspace = context.workspace;
+    let unmerged = context.unmerged;
     let cipher_path = entry.ciphertext_path();
     let plaintext = workspace.read(entry.path())?;
     let ciphertext = workspace.read(&cipher_path)?;
@@ -269,40 +286,73 @@ fn status_entry(
         }
     };
     let summary = CipherSummary::from_envelope(&envelope);
-    let data = if let Some(baseline) = store.and_then(|store| store.load(entry.path())) {
-        baseline_status(&baseline, &local, &summary)
+    let baseline = context.store.and_then(|store| store.load(entry.path()));
+    let data = if let Some(baseline) = &baseline {
+        let mut remote_diff = baseline.diff_cipher(&summary);
+        if !remote_diff.is_empty()
+            && let Some(identities) = context.identities
+            && let Ok(remote) = crypto::decrypt_source(identities, &ciphertext, entry.format())
+        {
+            remote_diff = baseline.diff_plain(&remote);
+        }
+        baseline_status(baseline.diff_plain(&local), remote_diff)
     } else {
         keyless_status(&local, &summary)
     };
     if index_conflicted {
-        let resolved_in_worktree = data == PairDataStatus::Clean
-            && workspace
-                .repository()
-                .and_then(|repo| repo.index_blob(&cipher_path, 2).ok().flatten())
-                .is_some_and(|ours| ours != ciphertext);
-        return Ok(PairStatus::new(
-            if resolved_in_worktree {
-                PairDataStatus::ResolvedPendingAdd(cipher_path)
-            } else {
-                PairDataStatus::Conflicted
-            },
-            recipients,
-        ));
+        let data = index_conflict_status(
+            workspace,
+            &cipher_path,
+            &ciphertext,
+            baseline.as_ref(),
+            data,
+        );
+        return Ok(PairStatus::new(data, recipients));
     }
     Ok(PairStatus::new(data, recipients))
+}
+
+fn index_conflict_status(
+    workspace: &Workspace,
+    cipher_path: &ManagedPath,
+    ciphertext: &[u8],
+    baseline: Option<&BaselineRecord>,
+    data: PairDataStatus,
+) -> PairDataStatus {
+    let stage = |number| {
+        workspace
+            .repository()
+            .and_then(|repo| repo.index_blob(cipher_path, number).ok().flatten())
+    };
+    let ours = stage(2);
+    let resolving = stage(3)
+        .zip(baseline)
+        .is_some_and(|(theirs, baseline)| baseline.is_resolving(&theirs));
+    match data {
+        // `resolve` merged cleanly, or the user finished editing the
+        // conflict document `resolve` wrote: only the index still records
+        // the conflict.
+        PairDataStatus::Clean
+            if resolving || ours.as_ref().is_some_and(|ours| *ours != ciphertext) =>
+        {
+            PairDataStatus::ResolvedPendingAdd(cipher_path.clone())
+        }
+        // `resolve` wrote a conflict document and kept the ours ciphertext;
+        // the user edited the plaintext and must seal it.
+        PairDataStatus::LocalEdits(diff)
+            if ours.as_ref().is_some_and(|ours| *ours == ciphertext) =>
+        {
+            PairDataStatus::LocalEdits(diff)
+        }
+        _ => PairDataStatus::Conflicted,
+    }
 }
 
 const fn not_applicable(data: PairDataStatus) -> PairStatus {
     PairStatus::new(data, RecipientStatus::NotApplicable)
 }
 
-fn baseline_status(
-    baseline: &BaselineRecord,
-    local: &SourceDocument,
-    summary: &CipherSummary,
-) -> PairDataStatus {
-    let local_diff = baseline.diff_plain(local);
-    let remote_diff = baseline.diff_cipher(summary);
+fn baseline_status(local_diff: BaselineDiff, remote_diff: BaselineDiff) -> PairDataStatus {
     match (local_diff.is_empty(), remote_diff.is_empty()) {
         (true, true) => PairDataStatus::Clean,
         (false, true) => PairDataStatus::LocalEdits(local_diff),

@@ -9,7 +9,7 @@ use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy};
 use crate::source::{Layout, LineEnding, Node, NodePath, SourceDocument, SourceError, parse};
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, ensure_plaintext_protected};
 
 mod plan;
 
@@ -43,6 +43,7 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
     let repository = workspace.require_repository()?;
     let entries = workspace.entries(paths, None)?;
     let _lock = workspace.lock()?;
+    let unprotected = workspace.unprotected_plaintext(&entries)?;
     let identities = workspace.identities()?;
     let store = workspace.baseline_store();
     let mut reports = Vec::new();
@@ -56,15 +57,17 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
         let base = repository.index_blob(&cipher_path, 1)?;
         reports.push(ResolveReport {
             path: entry.path().clone(),
-            result: resolve_entry(
-                workspace,
-                &identities,
-                store.as_ref(),
-                &entry,
-                base.as_deref(),
-                &ours,
-                &theirs,
-            ),
+            result: ensure_plaintext_protected(&unprotected, entry.path()).and_then(|()| {
+                resolve_entry(
+                    workspace,
+                    &identities,
+                    store.as_ref(),
+                    &entry,
+                    base.as_deref(),
+                    &ours,
+                    &theirs,
+                )
+            }),
         });
     }
     if reports.is_empty() {
@@ -103,6 +106,15 @@ fn resolve_entry(
     .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?
     {
         MergePlan::Merged(merged) => {
+            // Encrypt exactly what the plaintext will hold: rendering may
+            // normalize the merged layout (for example a reconciled template
+            // after concurrent key additions), and the pair must stay in sync.
+            let (plaintext, merged) = merged.render_verified().map_err(|error| {
+                GitveilError::new(
+                    ErrorCategory::Integrity,
+                    format!("merged plaintext failed round-trip verification at {path}: {error}"),
+                )
+            })?;
             // Resolve is a data command: it never extends access. The merged
             // content (which includes theirs-side values) is encrypted to the
             // intersection of the ours-side envelope set and the policy, so a
@@ -151,12 +163,6 @@ fn resolve_entry(
                     format!("merge result failed semantic verification at {path}"),
                 ));
             }
-            let (plaintext, _) = verified.render_verified().map_err(|error| {
-                GitveilError::new(
-                    ErrorCategory::Integrity,
-                    format!("merged plaintext failed round-trip verification at {path}: {error}"),
-                )
-            })?;
             workspace.write_ciphertext(&cipher_path, &ciphertext)?;
             workspace.write_plaintext(path, &plaintext)?;
             if let Some(store) = store {
@@ -182,9 +188,31 @@ fn resolve_entry(
         } => {
             workspace.write_ciphertext(&cipher_path, ours)?;
             workspace.write_plaintext(path, document.as_slice())?;
+            record_conflict_baseline(store, entry, &ours_document, ours, theirs)?;
             Ok(ResolveOutcome::ConflictWritten(node))
         }
     }
+}
+
+fn record_conflict_baseline(
+    store: Option<&BaselineStore>,
+    entry: &ResolvedManifestEntry<'_>,
+    ours_document: &SourceDocument,
+    ours: &[u8],
+    theirs: &[u8],
+) -> Result<()> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let ours_envelope = CiphertextEnvelope::parse(ours, entry.format())
+        .map_err(|error| GitveilError::ciphertext(entry.path(), &error.to_string()))?;
+    let record = BaselineRecord::capture(
+        ours_document,
+        &CipherSummary::from_envelope(&ours_envelope),
+        BaselineStore::fresh_salt(),
+    )
+    .resolving(theirs);
+    store.save(entry.path(), &record)
 }
 
 fn ensure_no_unsealed_local_edits(

@@ -1,8 +1,10 @@
 //!
-//! A baseline record captures the state of a managed pair at the last
-//! successful `open`/`seal`/`resolve` as salted digests: one digest per
-//! sync unit plus one digest for the residual layout. Digests answer only
-//! "changed or not"; no plaintext value is stored.
+//! A baseline record captures the ciphertext content of a managed pair at
+//! the last successful `open`/`seal`/`resolve` as salted digests: one digest
+//! per sync unit plus one digest for the residual layout. Digests answer only
+//! "changed or not"; no plaintext value is stored. The record also keeps the
+//! synchronized ciphertext envelope itself (already public in Git history) so
+//! a later `open` can decrypt the common base for a true three-way merge.
 //!
 //! A sync unit is a top-level key together with the layout that travels
 //! with it (its dotenv entry: leading comments, quoting, inline comment).
@@ -21,7 +23,7 @@ use zeroize::Zeroizing;
 use crate::envelope::CiphertextEnvelope;
 use crate::source::{DotenvLayout, FormatLayout, Layout, Node, SourceDocument};
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const SALT_BYTES: usize = 32;
 const KEY_DOMAIN: &[u8] = b"gitveil-baseline-key-v1";
 const LAYOUT_DOMAIN: &[u8] = b"gitveil-baseline-layout-v1";
@@ -102,19 +104,24 @@ fn units_of(document: &SourceDocument) -> Vec<(String, UnitView<'_>)> {
     }
 }
 
-/// The layout no key owns: line ending, trailing newline, and trailing file
-/// comments. For non-dotenv formats the whole layout is residual.
+/// The layout no key owns: line ending, trailing newline, file-level
+/// header comments (separated from the first key by a blank line), and
+/// trailing file comments. For non-dotenv formats the whole layout is
+/// residual.
 pub(crate) fn residual_layout(document: &SourceDocument) -> Layout {
     let layout = document.layout();
     match layout.format_layout() {
         FormatLayout::Dotenv {
-            trailing_comments, ..
+            leading_comments,
+            trailing_comments,
+            ..
         } => {
             let mut residual = Layout::new_for_format(
                 document.format(),
                 layout.line_ending(),
                 layout.trailing_newline(),
             );
+            residual.set_leading_comments(leading_comments.clone());
             residual.set_trailing_comments(trailing_comments.clone());
             residual
         }
@@ -154,10 +161,15 @@ fn unit_bytes(view: &UnitView<'_>) -> Zeroizing<Vec<u8>> {
 pub struct CipherSummary {
     units: BTreeMap<String, String>,
     layout: String,
+    envelope: Option<String>,
 }
 
 impl CipherSummary {
     pub fn from_envelope(envelope: &CiphertextEnvelope) -> Self {
+        let serialized = envelope
+            .to_json_bytes()
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
         let mut units: BTreeMap<String, String> = BTreeMap::new();
         for (path, leaf) in envelope.leaf_entries() {
             let unit = path.top_level_unit();
@@ -170,6 +182,7 @@ impl CipherSummary {
         Self {
             units,
             layout: envelope.layout_ciphertext().to_owned(),
+            envelope: serialized,
         }
     }
 
@@ -183,6 +196,7 @@ impl CipherSummary {
         Self {
             units: BTreeMap::new(),
             layout: String::new(),
+            envelope: None,
         }
     }
 }
@@ -196,6 +210,12 @@ pub struct BaselineRecord {
     layout: String,
     cipher_units: BTreeMap<String, String>,
     cipher_layout: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    envelope: Option<String>,
+    /// SHA-256 of the theirs-stage ciphertext whose conflict document
+    /// `resolve` wrote to the plaintext, while that merge is in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolving: Option<String>,
 }
 
 /// Directionless difference sets against the recorded baseline.
@@ -253,7 +273,30 @@ impl BaselineRecord {
             ),
             cipher_units,
             cipher_layout: digest(CIPHER_LAYOUT_DOMAIN, &salt, b"", cipher.layout.as_bytes()),
+            envelope: cipher.envelope.clone(),
+            resolving: None,
         }
+    }
+
+    /// Marks this record as the state written by `resolve` for a conflict
+    /// against the given theirs-stage ciphertext.
+    pub fn resolving(mut self, theirs: &[u8]) -> Self {
+        self.resolving = Some(hex::encode(Sha256::digest(theirs)));
+        self
+    }
+
+    /// Answers whether `resolve` wrote a conflict document for exactly this
+    /// theirs-stage ciphertext.
+    pub fn is_resolving(&self, theirs: &[u8]) -> bool {
+        self.resolving
+            .as_deref()
+            .is_some_and(|recorded| recorded == hex::encode(Sha256::digest(theirs)))
+    }
+
+    /// The ciphertext envelope that was synchronized when this record was
+    /// captured; decrypting it yields the common base of the next merge.
+    pub fn base_envelope(&self) -> Option<&[u8]> {
+        self.envelope.as_deref().map(str::as_bytes)
     }
 
     /// Answers whether `view` matches the recorded digest for `key`.

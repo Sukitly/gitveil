@@ -11,6 +11,7 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
     let trailing_newline = normalized.ends_with('\n');
     let lines = normalized.split('\n').collect::<Vec<_>>();
     let mut values = IndexMap::new();
+    let mut leading_comments = Vec::new();
     let mut layouts = Vec::new();
     let mut pending = Vec::new();
     let mut index = 0;
@@ -47,17 +48,28 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
 
         let (value, quote, consumed, inline_comment) = parse_value(raw_value, &lines[index..])?;
         index += consumed;
+        let mut entry_leading = std::mem::take(&mut pending);
+        if layouts.is_empty()
+            && let Some(last_blank) = entry_leading
+                .iter()
+                .rposition(|line| line.trim().is_empty())
+        {
+            let attached = entry_leading.split_off(last_blank + 1);
+            leading_comments = entry_leading;
+            entry_leading = attached;
+        }
         values.insert(key.to_owned(), Node::Scalar(Scalar::String(value)));
         layouts.push(DotenvLayout {
             key: key.to_owned(),
             exported,
             quote,
-            leading: std::mem::take(&mut pending),
+            leading: entry_leading,
             inline_comment,
         });
     }
 
     let mut layout = Layout::new_for_format(SourceFormat::Dotenv, line_ending, trailing_newline);
+    layout.set_leading_comments(leading_comments);
     layout.set_dotenv(layouts);
     layout.set_trailing_comments(pending);
     Ok(SourceDocument::new(
@@ -72,6 +84,10 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
         return Err(generate_error("dotenv root must be a mapping"));
     };
     let mut output = String::new();
+    for line in document.layout().leading_comments() {
+        output.push_str(line);
+        output.push('\n');
+    }
     for (key, node) in values {
         let Some(Scalar::String(value)) = node.scalar() else {
             return Err(generate_error("dotenv values must be strings"));

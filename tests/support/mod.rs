@@ -244,6 +244,31 @@ impl GitFixture {
             serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
         )
         .expect("write manifest");
+        self.write_managed_ignore(entries.iter().map(|(path, _, _)| *path));
+        if self.root().join(".git").exists() {
+            assert_success(
+                self.run_gitveil(&["policy", "trust", "team"]),
+                "approve fixture policy",
+            );
+        }
+    }
+
+    /// Writes the managed `.gitignore` block exactly as `gitveil add` renders
+    /// it, so plaintext paths of a hand-written manifest stay protected.
+    ///
+    /// # Panics
+    /// Panics when `.gitignore` cannot be written.
+    pub fn write_managed_ignore<'a>(&self, paths: impl IntoIterator<Item = &'a str>) {
+        let mut block = String::from("# BEGIN gitveil managed files\n");
+        for path in paths {
+            block.push('/');
+            block.push_str(path);
+            block.push_str("\n!/");
+            block.push_str(path);
+            block.push_str(".gitveil\n");
+        }
+        block.push_str("# END gitveil managed files\n");
+        fs::write(self.root().join(".gitignore"), block).expect("write managed ignore");
     }
 
     /// Writes the default manifest and commits the workspace configuration.

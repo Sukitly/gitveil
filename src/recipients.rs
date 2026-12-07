@@ -27,6 +27,7 @@ use crate::path::ManagedPath;
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy, PolicyName};
 use crate::runtime::{PrivateRuntime, acquire_lock};
 use crate::source::SourceDocument;
+use crate::trust::TrustStore;
 use crate::workspace::write_ciphertext_file;
 
 pub(crate) use plan::{ConvergenceAction, PolicyDelta};
@@ -269,6 +270,11 @@ fn authorize(
                 "gitveil recipient",
             )
         })?;
+    if manifest_disposition != ManifestDisposition::Withheld
+        && let Some(approved) = candidate.recipient_policy(&policy_name)
+    {
+        TrustStore::new(repository.runtime_path()).approve(approved)?;
+    }
 
     Ok(AuthorizationOutcome {
         policy: policy_name,

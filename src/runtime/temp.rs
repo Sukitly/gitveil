@@ -73,10 +73,13 @@ impl PrivateRuntime {
             let entry = entry.map_err(|error| {
                 GitveilError::io("read runtime entry", Some(self.root.clone()), &error)
             })?;
-            // The operation lock coordinates concurrent processes and the
-            // `state/` directory holds persistent baseline records; neither is
-            // ephemeral scratch.
-            if matches!(entry.file_name().to_str(), Some("operation.lock" | "state")) {
+            // The operation lock coordinates concurrent processes, `state/`
+            // holds persistent baseline records, and `trust.json` records
+            // locally approved policies; none of them is ephemeral scratch.
+            if matches!(
+                entry.file_name().to_str(),
+                Some("operation.lock" | "state" | "trust.json")
+            ) {
                 continue;
             }
             let path = entry.path();

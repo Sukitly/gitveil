@@ -67,7 +67,9 @@ impl Format {
         if let Some(comment) = &model.comment {
             text.push_str("# ");
             text.push_str(comment);
-            text.push('\n');
+            // A blank line marks a file-level header comment rather than a
+            // comment attached to the first key.
+            text.push_str("\n\n");
         }
         for (key, value) in &model.values {
             let line = match self {
@@ -1196,6 +1198,12 @@ fn accepted_encodings_round_trip_byte_for_byte() {
             fs::write(&path, &input).expect("write variant");
             let seal = lab.gitveil(&pair.local, &["seal"]);
             if !seal.status.success() {
+                if label == "UTF-8 BOM" && !text(&seal).contains("BOM") {
+                    report.push(format!(
+                        "{format:?} {label}: refusal did not mention BOM: {}",
+                        text(&seal)
+                    ));
+                }
                 continue;
             }
             fs::remove_file(&path).expect("remove plaintext");
@@ -1210,4 +1218,149 @@ fn accepted_encodings_round_trip_byte_for_byte() {
         }
     }
     assert!(report.is_empty(), "{}", report.join("\n"));
+}
+
+/// Explicitly approving a manifest policy with `gitveil policy trust` unlocks
+/// first-time sealing for that exact recipient set, and any later manifest
+/// edit invalidates the approval until re-approved.
+#[test]
+fn policy_trust_approves_exact_recipients_and_invalidates_on_edit() {
+    let lab = Lab::new();
+    let pair = lab.pair(Format::Dotenv);
+    let manifest_path = pair.origin.join(".gitveilrc.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+            .expect("manifest JSON");
+    manifest["recipientPolicies"]["ops"] = serde_json::json!({ "age": [lab.recipient] });
+    manifest["files"]
+        .as_array_mut()
+        .expect("files array")
+        .push(serde_json::json!({
+            "path": "prod.env",
+            "format": "dotenv",
+            "recipientPolicy": "ops"
+        }));
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+    let mut ignore = fs::read_to_string(pair.origin.join(".gitignore")).expect("read ignore");
+    ignore.push_str("/prod.env\n!/prod.env.gitveil\n");
+    fs::write(pair.origin.join(".gitignore"), ignore).expect("write ignore");
+
+    let prod = pair.origin.join("prod.env");
+    fs::write(&prod, format!("PROD=prod-{}\n", lab.token)).expect("write prod");
+    fs::set_permissions(&prod, fs::Permissions::from_mode(0o600)).expect("secure prod");
+
+    let refused = lab.gitveil(&pair.origin, &["seal", "prod.env"]);
+    assert!(!refused.status.success(), "unapproved policy must refuse");
+    assert!(
+        text(&refused).contains("gitveil policy trust ops"),
+        "refusal should point to policy trust: {}",
+        text(&refused)
+    );
+
+    lab.gitveil_ok(&pair.origin, &["policy", "trust", "ops"]);
+    lab.gitveil_ok(&pair.origin, &["seal", "prod.env"]);
+
+    // Hand-editing the policy invalidates the approval for another new file.
+    manifest["recipientPolicies"]["ops"] =
+        serde_json::json!({ "age": [lab.recipient, lab.second_recipient] });
+    manifest["files"]
+        .as_array_mut()
+        .expect("files array")
+        .push(serde_json::json!({
+            "path": "staging.env",
+            "format": "dotenv",
+            "recipientPolicy": "ops"
+        }));
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+    let mut ignore = fs::read_to_string(pair.origin.join(".gitignore")).expect("read ignore");
+    ignore.push_str("/staging.env\n!/staging.env.gitveil\n");
+    fs::write(pair.origin.join(".gitignore"), ignore).expect("write ignore");
+    let staging = pair.origin.join("staging.env");
+    fs::write(&staging, format!("STAGE=stage-{}\n", lab.token)).expect("write staging");
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o600)).expect("secure staging");
+    // Remove prod.env.gitveil so only the trust record (not sibling drift) is tested.
+    fs::remove_file(pair.origin.join("prod.env.gitveil")).expect("remove sibling");
+    let refused_again = lab.gitveil(&pair.origin, &["seal", "staging.env"]);
+    assert!(
+        !refused_again.status.success(),
+        "manifest recipient edit must invalidate previous policy trust"
+    );
+}
+
+/// Dotenv comment ownership follows blank-line separation: a comment followed
+/// by a blank line is a file header independent of the first key, whereas a
+/// comment directly above the first key belongs to that key.
+#[test]
+fn dotenv_blank_line_separates_header_comment_from_first_key() {
+    let lab = Lab::new();
+
+    // Case 1: blank line separates the header from `a` -> independent.
+    let pair = lab.pair(Format::Dotenv);
+    let local_header = format!(
+        "# header-local-{t}\n\na=base-a-{t}\nb=base-b-{t}\nc=base-c-{t}\n",
+        t = lab.token
+    );
+    let remote_val_a = format!(
+        "# note-base-{t}\n\na=remote-a-{t}\nb=base-b-{t}\nc=base-c-{t}\n",
+        t = lab.token
+    );
+    fs::write(pair.local.join(".env"), &local_header).expect("write local header");
+    fs::write(pair.origin.join(".env"), &remote_val_a).expect("write remote val_a");
+    lab.gitveil_ok(&pair.origin, &["seal"]);
+    lab.git_ok(&pair.origin, &["commit", "-qam", "remote a"]);
+    lab.git_ok(&pair.local, &["pull", "-q"]);
+    let open = lab.gitveil(&pair.local, &["open"]);
+    assert!(
+        open.status.success(),
+        "header comment separated by a blank line must not conflict with key a: {}",
+        text(&open)
+    );
+    let merged = fs::read_to_string(pair.local.join(".env")).expect("read merged");
+    assert_eq!(
+        merged,
+        format!(
+            "# header-local-{t}\n\na=remote-a-{t}\nb=base-b-{t}\nc=base-c-{t}\n",
+            t = lab.token
+        )
+    );
+
+    // Case 2: no blank line -> comment is attached to `a` and conflicts with editing `a`.
+    let pair = lab.pair(Format::Dotenv);
+    let base_attached = format!(
+        "# attached-base-{t}\na=base-a-{t}\nb=base-b-{t}\n",
+        t = lab.token
+    );
+    fs::write(pair.origin.join(".env"), &base_attached).expect("write attached base");
+    lab.gitveil_ok(&pair.origin, &["seal"]);
+    lab.git_ok(&pair.origin, &["commit", "-qam", "attached base"]);
+    lab.git_ok(&pair.local, &["pull", "-q"]);
+    lab.gitveil_ok(&pair.local, &["open"]);
+
+    let local_comment = format!(
+        "# attached-local-{t}\na=base-a-{t}\nb=base-b-{t}\n",
+        t = lab.token
+    );
+    let remote_edit = format!(
+        "# attached-base-{t}\na=remote-a-{t}\nb=base-b-{t}\n",
+        t = lab.token
+    );
+    fs::write(pair.local.join(".env"), &local_comment).expect("write local attached comment");
+    fs::write(pair.origin.join(".env"), &remote_edit).expect("write remote a edit");
+    lab.gitveil_ok(&pair.origin, &["seal"]);
+    lab.git_ok(&pair.origin, &["commit", "-qam", "remote a edit"]);
+    lab.git_ok(&pair.local, &["pull", "-q"]);
+    let open = lab.gitveil(&pair.local, &["open"]);
+    assert!(
+        reports_conflict(&open),
+        "comment directly above key a must conflict when remote edits a: {}",
+        text(&open)
+    );
 }
