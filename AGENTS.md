@@ -7,6 +7,7 @@ These instructions apply to the entire repository. Explicit user instructions fo
 Before changing code, read the documents relevant to the task:
 
 - [README.md](README.md) for product behavior, installation, and security boundaries.
+- [docs/envelope-v2.md](docs/envelope-v2.md) for the Gitveil v2 post-quantum cryptographic and envelope specification.
 - [CONTRIBUTING.md](CONTRIBUTING.md) for the development environment, tests, and pull request expectations.
 - [SECURITY.md](SECURITY.md) for vulnerability reporting.
 - [docs/getting-started.md](docs/getting-started.md) for the user-facing setup path.
@@ -15,10 +16,9 @@ Inspect the existing implementation and tests before proposing changes. Do not i
 
 ## Repository constraints
 
-- Gitveil is one Rust 2024 package with a library and a thin binary.
+- Gitveil is one Rust 2024 package with a library and a thin binary; all cryptography runs in pure Rust with zero runtime sidecars.
 - Supported production hosts are macOS and Linux.
 - The Rust version is pinned in `rust-toolchain.toml`.
-- Compatible SOPS and age-keygen builds and artifact checksums are declared in `scripts/_lib/sops_artifacts.py` and `scripts/_lib/age_keygen_artifacts.py`.
 - Files directly under `scripts/` are executable entry points; import-only Python modules belong under `scripts/_lib/` and must not be executable.
 - GitHub Releases is the only authoritative distribution source. Release installers are immutable version assets with embedded native-archive checksums; never install from a moving branch or publish an incomplete binary-only distribution.
 - `Cargo.toml` intentionally has `publish = false`; do not publish the crate or create releases unless explicitly requested.
@@ -32,11 +32,12 @@ Keep pure policy and transformation code separate from external effects.
 
 - Pure domain modules and feature-local `plan` modules must not access the filesystem, processes, Git, SOPS, environment, network, clock, threads, or randomness.
 - `scripts/check-functional-core.py` is the executable declaration of modules that belong to the functional core. Add new pure modules to that declaration rather than bypassing the check.
-- `src/source/` owns typed and lossless source parsing and rendering.
+- `src/source/` owns typed and lossless CST source parsing and rendering.
 - `src/semantic/` owns pure semantic diff and merge behavior.
-- `src/git/`, `src/sops/`, `src/age.rs`, and `src/runtime/` contain external adapters.
-- Top-level feature modules such as `identity`, `configure`, `seal`, `open`, `status`, `verify`, and `resolve` orchestrate pure decisions and explicit effects.
-- `src/main.rs` remains a thin CLI entry point; reusable behavior belongs in the library.
+- `src/envelope.rs` owns the pure Gitveil v2 canonical JSON envelope model and framing.
+- `src/crypto.rs`, `src/identity.rs`, `src/git/`, `src/confine.rs`, and `src/runtime/` contain external/cryptographic adapters.
+- Top-level feature modules such as `identity`, `configure`, `policy`, `recipients`, `seal`, `open`, `diff`, `status`, `doctor`, `verify`, and `resolve` orchestrate pure decisions and explicit effects.
+- `src/cli/` owns CLI argument parsing, output rendering (text and JSON), and dispatch; `src/main.rs` remains a thin entry point.
 
 Choose the correct abstraction rather than the smallest diff. Do not duplicate policy in an orchestrator when it belongs in a pure model or plan.
 
@@ -46,12 +47,12 @@ Treat these as product contracts:
 
 - Secret values, private identities, data keys, and decrypted comments must not enter argv, Git metadata, logs, errors, reports, baselines, or tracked fixtures.
 - Secret-bearing values must not gain `Debug` or `Display` implementations that can reveal their contents.
-- Unknown Git or SOPS stderr is redacted by default. Preserve typed error categories instead of forwarding arbitrary subprocess output.
-- SOPS and age-keygen subprocess arguments never contain secret values or private identity material.
-- Git subprocesses use read-only plumbing. Gitveil never modifies the index, Git configuration, hooks, attributes, or Git state outside `.git/gitveil/`.
-- Workspace paths are validated before descriptor-relative filesystem access. Symlink and submodule escapes must fail closed.
-- Owner-only permissions are required for plaintext, generated identities, identity staging, runtime directories, temporary files, local IPC, and installed private sidecars where applicable.
-- Production code must not use `unwrap` or `expect` for external input, filesystem, Git, SOPS, process, or protocol results.
+- Only hybrid post-quantum `mlkem768x25519` (`age1pq1...`) recipients are accepted; legacy pure-X25519 keys remain compiled out.
+- Unknown Git stderr is redacted by default. Preserve typed error categories instead of forwarding arbitrary subprocess output.
+- Git subprocesses use read-only plumbing with explicit deadlines and kill/reap enforcement. Gitveil never modifies the index, Git configuration, hooks, attributes, or Git state outside `.git/gitveil/`.
+- Workspace paths are validated and accessed through descriptor-relative `NOFOLLOW` confinement. Symlink and submodule escapes must fail closed.
+- Owner-only permissions are required for plaintext, generated identities, identity staging, runtime directories, and temporary files.
+- Production code must not use `unwrap` or `expect` for external input, filesystem, Git, process, or protocol results.
 - Do not add `unsafe` code. If a platform security API has no safe wrapper, obtain maintainer approval, document the local invariant, and add platform coverage first.
 - Do not weaken a security assertion to accommodate nondeterministic fixture behavior. Isolate the external source of nondeterminism instead.
 
@@ -74,7 +75,7 @@ Match the test level to the contract:
 
 - Keep pure decision tests colocated with their modules.
 - Use contract tests for public domain behavior.
-- Use real ephemeral repositories and real pinned SOPS and age-keygen executables for Git, SOPS, identity, filesystem, process, and runtime integration behavior.
+- Use real ephemeral repositories and generated post-quantum identities for Git, crypto, identity, filesystem, process, and runtime integration behavior.
 - Inject failures only at external boundaries that cannot be triggered reliably; do not mock the semantic core.
 - Generate unique age identities and plaintext canaries at test time. Never add a private identity or plaintext secret fixture.
 - Assert unchanged ciphertext and encrypted leaves byte-for-byte where stability is part of the contract.

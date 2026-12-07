@@ -1,6 +1,6 @@
 # Releasing Gitveil
 
-GitHub Releases is Gitveil's only authoritative distribution source. Releases contain complete native archives for Linux and macOS, a version-pinned installer, a checksum manifest, and GitHub artifact attestations. Gitveil is not published to crates.io, and no release artifact may omit the private SOPS or age-keygen sidecar.
+GitHub Releases is Gitveil's only authoritative distribution source. Releases contain complete native archives for Linux and macOS, a version-pinned installer, a checksum manifest, and GitHub artifact attestations. Gitveil is a self-contained pure-Rust binary with no external sidecars.
 
 ## Release contract
 
@@ -15,7 +15,7 @@ gitveil-installer.sh
 SHA256SUMS
 ```
 
-Every native archive contains `bin/`, `libexec/`, and `share/licenses/` as one installation unit. `gitveil-installer.sh` embeds the four archive digests and a fixed `vMAJOR.MINOR.PATCH` download path. It never resolves a moving branch or downloads an executable that is not covered by its embedded checksum table.
+Every native archive contains `bin/gitveil` and `share/licenses/gitveil/LICENSE` as one installation unit. `gitveil-installer.sh` embeds the four archive digests and a fixed `vMAJOR.MINOR.PATCH` download path. It never resolves a moving branch or downloads an executable that is not covered by its embedded checksum table.
 
 Published releases are immutable. Their tag and assets cannot be replaced or deleted. A release that needs a code or packaging correction must use a new patch version.
 
@@ -52,7 +52,7 @@ The tag-triggered release workflow:
 
 1. verifies that the tag is exact SemVer, matches `Cargo.toml`, and points to `origin/main`;
 2. runs the native host suite on Linux x86_64, Linux aarch64, macOS Intel, and macOS aarch64;
-3. builds the Gitveil binary and fetches only the current runner's checksum-pinned official sidecars;
+3. builds the standalone native Gitveil release binary;
 4. constructs and smoke-tests the complete native archive on each runner;
 5. transfers all four archives with per-archive checksums;
 6. generates the version-pinned installer and aggregate `SHA256SUMS` manifest;
