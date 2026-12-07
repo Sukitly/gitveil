@@ -107,13 +107,11 @@ fn merge_documents(
     let local_keys: Vec<String> = local
         .root()
         .mapping_keys()
-        .map(|keys| keys.into_iter().map(str::to_owned).collect())
-        .unwrap_or_default();
+        .map_or_default(|keys| keys.into_iter().map(str::to_owned).collect());
     let remote_keys: Vec<String> = remote
         .root()
         .mapping_keys()
-        .map(|keys| keys.into_iter().map(str::to_owned).collect())
-        .unwrap_or_default();
+        .map_or_default(|keys| keys.into_iter().map(str::to_owned).collect());
 
     let mut merged: IndexMap<String, (Node, Side)> = IndexMap::new();
 

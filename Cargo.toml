@@ -2,7 +2,7 @@
 name = "gitveil"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT"
 description = "Structured secret file encryption for Git repositories"
 repository = "https://github.com/Sukitly/gitveil"
@@ -18,30 +18,30 @@ path = "src/main.rs"
 
 [dependencies]
 age = { version = "0.13.0", default-features = false, features = ["armor"] }
-base64 = "0.23.0"
+base64 = "0.23.1"
 bech32 = "0.12.0"
-camino = { version = "1.2.4", features = ["serde1"] }
+camino = { version = "1.2.6", features = ["serde1"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
-clap = { version = "4.6.4", features = ["derive", "env", "wrap_help"] }
+clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
 hex = "0.4.3"
 hkdf = "0.13.0"
 hmac = { version = "0.13.0", features = ["zeroize"] }
-indexmap = { version = "2.14.0", features = ["serde"] }
-rand = "0.10.2"
+indexmap = { version = "2.14.2", features = ["serde"] }
+rand = "0.10.4"
 semver = "1.0.28"
-similar = "3.1.1"
+similar = "3.2.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["arbitrary_precision", "preserve_order"] }
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 subtle = "2.6.1"
 tempfile = "3.27.0"
-thiserror = "2.0.19"
-toml_edit = { version = "0.25.13", features = ["serde"] }
-unicode-normalization = "0.1.25"
+thiserror = "2.0.21"
+toml_edit = { version = "0.25.21", features = ["serde"] }
+unicode-normalization = "0.1.26"
 wait-timeout = "0.2.1"
-yaml-edit = { version = "0.2.3", default-features = false }
-yaml_serde = "0.10.4"
-zeroize = { version = "1.9.0", features = ["derive"] }
+yaml-edit = { version = "0.3.6", default-features = false }
+yaml_serde = "0.10.7"
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process"] }
@@ -49,7 +49,7 @@ rustix = { version = "1.1.6", features = ["fs", "process"] }
 [dev-dependencies]
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
-regex = "1.13.1"
+regex = "1.13.2"
 serial_test = "4.0.1"
 
 [profile.release]
@@ -68,6 +68,7 @@ unreachable_pub = "deny"
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
+assert_is_empty = "allow"
 missing_errors_doc = "allow"
 must_use_candidate = "allow"
 return_self_not_must_use = "allow"

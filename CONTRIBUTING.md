@@ -8,7 +8,7 @@ Required tools for source development:
 
 - macOS or Linux
 - Git 2.20+
-- Rust 1.98.0, selected automatically by `rust-toolchain.toml`
+- Rust 1.100.1, selected automatically by `rust-toolchain.toml`
 - Python 3.9+
 
 GitHub Actions installs the pinned `cargo-nextest` and `cargo-deny` versions used by the complete merge gates. No external SOPS or age binaries are required for development or tests.
