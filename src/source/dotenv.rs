@@ -57,9 +57,9 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
         });
     }
 
-    let mut layout = Layout::new(line_ending, trailing_newline);
+    let mut layout = Layout::new_for_format(SourceFormat::Dotenv, line_ending, trailing_newline);
     layout.set_dotenv(layouts);
-    layout.set_preamble_comments(pending);
+    layout.set_trailing_comments(pending);
     Ok(SourceDocument::new(
         SourceFormat::Dotenv,
         Node::Mapping(values),
@@ -103,7 +103,7 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
         }
         output.push('\n');
     }
-    for line in document.layout().preamble_comments() {
+    for line in document.layout().trailing_comments() {
         output.push_str(line);
         output.push('\n');
     }
@@ -129,7 +129,7 @@ fn parse_value(
     } else if let Some(value) = raw.strip_prefix('"') {
         parse_quoted(value, remaining, '"', QuoteStyle::Double)
     } else {
-        let comment_index = raw.find(" #");
+        let comment_index = find_inline_comment(raw);
         let value = comment_index
             .map_or(raw, |index| &raw[..index])
             .trim_end()
@@ -137,6 +137,16 @@ fn parse_value(
         let comment = comment_index.map(|index| raw[index..].trim_start().to_owned());
         Ok((value, QuoteStyle::Unquoted, 0, comment))
     }
+}
+
+fn find_inline_comment(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    for index in 1..bytes.len() {
+        if bytes[index] == b'#' && matches!(bytes[index - 1], b' ' | b'\t') {
+            return Some(index - 1);
+        }
+    }
+    None
 }
 
 fn parse_quoted(
@@ -148,7 +158,11 @@ fn parse_quoted(
     let mut joined = first.to_owned();
     let mut consumed = 0;
     loop {
-        if let Some(end) = find_unescaped(&joined, quote) {
+        let end = match style {
+            QuoteStyle::Single => joined.find(quote),
+            QuoteStyle::Double | QuoteStyle::Unquoted => find_unescaped(&joined, quote),
+        };
+        if let Some(end) = end {
             let suffix = joined[end + quote.len_utf8()..].trim();
             if !suffix.is_empty() && !suffix.starts_with('#') {
                 return Err(parse_error("unexpected content after quoted value"));

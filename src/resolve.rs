@@ -225,6 +225,6 @@ fn empty_document(entry: &ResolvedManifestEntry<'_>) -> SourceDocument {
     SourceDocument::new(
         entry.format(),
         Node::Mapping(indexmap::IndexMap::new()),
-        Layout::new(LineEnding::Lf, true),
+        Layout::new_for_format(entry.format(), LineEnding::Lf, true),
     )
 }

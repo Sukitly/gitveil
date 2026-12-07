@@ -1,3 +1,5 @@
+use similar::{DiffTag, TextDiff};
+
 use crate::error::SecretBytes;
 use crate::semantic::{MergeResult, merge};
 use crate::source::{Layout, NodePath, SourceDocument, SourceError};
@@ -45,28 +47,90 @@ fn build_conflict(
     theirs: &SourceDocument,
     marker_size: usize,
 ) -> Result<SecretBytes, SourceError> {
-    let ours = SecretBytes::new(ours.generate()?);
-    let theirs = SecretBytes::new(theirs.generate()?);
+    let ours_bytes = SecretBytes::new(ours.generate()?);
+    let theirs_bytes = SecretBytes::new(theirs.generate()?);
     let marker = "<".repeat(marker_size);
     let divider = "=".repeat(marker_size);
     let end = ">".repeat(marker_size);
-    let mut output =
-        Vec::with_capacity(ours.as_slice().len() + theirs.as_slice().len() + marker.len() * 3 + 32);
+
+    let (Ok(ours_str), Ok(theirs_str)) = (
+        std::str::from_utf8(ours_bytes.as_slice()),
+        std::str::from_utf8(theirs_bytes.as_slice()),
+    ) else {
+        return Ok(whole_file_conflict(
+            ours_bytes.as_slice(),
+            theirs_bytes.as_slice(),
+            &marker,
+            &divider,
+            &end,
+        ));
+    };
+
+    let ours_lines: Vec<&str> = ours_str.split_inclusive('\n').collect();
+    let theirs_lines: Vec<&str> = theirs_str.split_inclusive('\n').collect();
+    let diff = TextDiff::from_lines(ours_str, theirs_str);
+    let mut output = Vec::with_capacity(
+        ours_bytes.as_slice().len() + theirs_bytes.as_slice().len() + marker.len() * 3 + 32,
+    );
+    for op in diff.ops() {
+        match op.tag() {
+            DiffTag::Equal => {
+                for line in &ours_lines[op.old_range()] {
+                    output.extend_from_slice(line.as_bytes());
+                }
+            }
+            DiffTag::Delete | DiffTag::Insert | DiffTag::Replace => {
+                output.extend_from_slice(marker.as_bytes());
+                output.extend_from_slice(b" ours\n");
+                let mut wrote_ours = false;
+                for line in &ours_lines[op.old_range()] {
+                    output.extend_from_slice(line.as_bytes());
+                    wrote_ours = true;
+                }
+                if wrote_ours && !output.ends_with(b"\n") {
+                    output.push(b'\n');
+                }
+                output.extend_from_slice(divider.as_bytes());
+                output.push(b'\n');
+                let mut wrote_theirs = false;
+                for line in &theirs_lines[op.new_range()] {
+                    output.extend_from_slice(line.as_bytes());
+                    wrote_theirs = true;
+                }
+                if wrote_theirs && !output.ends_with(b"\n") {
+                    output.push(b'\n');
+                }
+                output.extend_from_slice(end.as_bytes());
+                output.extend_from_slice(b" theirs\n");
+            }
+        }
+    }
+    Ok(SecretBytes::new(output))
+}
+
+fn whole_file_conflict(
+    ours: &[u8],
+    theirs: &[u8],
+    marker: &str,
+    divider: &str,
+    end: &str,
+) -> SecretBytes {
+    let mut output = Vec::with_capacity(ours.len() + theirs.len() + marker.len() * 3 + 32);
     output.extend_from_slice(marker.as_bytes());
     output.extend_from_slice(b" ours\n");
-    output.extend_from_slice(ours.as_slice());
-    if !ours.as_slice().ends_with(b"\n") {
+    output.extend_from_slice(ours);
+    if !ours.ends_with(b"\n") {
         output.push(b'\n');
     }
     output.extend_from_slice(divider.as_bytes());
     output.push(b'\n');
-    output.extend_from_slice(theirs.as_slice());
-    if !theirs.as_slice().ends_with(b"\n") {
+    output.extend_from_slice(theirs);
+    if !theirs.ends_with(b"\n") {
         output.push(b'\n');
     }
     output.extend_from_slice(end.as_bytes());
     output.extend_from_slice(b" theirs\n");
-    Ok(SecretBytes::new(output))
+    SecretBytes::new(output)
 }
 
 #[cfg(test)]

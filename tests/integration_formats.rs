@@ -75,3 +75,88 @@ fn all_four_formats_round_trip_losslessly_through_seal_and_open() {
         );
     }
 }
+
+#[test]
+fn toml_yaml_and_json_merge_concurrent_key_additions_during_open() {
+    let fixture = GitFixture::new();
+    fixture.write_manifest(&[
+        ("config.toml", "toml"),
+        ("config.yaml", "yaml"),
+        ("config.json", "json"),
+    ]);
+    fs::write(
+        fixture.root().join("config.toml"),
+        "# toml header\na = \"base\"\n",
+    )
+    .expect("write toml");
+    fs::write(
+        fixture.root().join("config.yaml"),
+        "# yaml header\na: base\n",
+    )
+    .expect("write yaml");
+    fs::write(
+        fixture.root().join("config.json"),
+        "{\n    \"a\": \"base\"\n}\n",
+    )
+    .expect("write json");
+
+    assert_success(fixture.run_gitveil(&["seal"]), "initial seal");
+    let snap = tempfile::tempdir().expect("state snapshot");
+    fixture.snapshot_state(snap.path());
+
+    // Remote adds key `remote_key` on all 3 formats and seals.
+    fs::write(
+        fixture.root().join("config.toml"),
+        "# toml header\na = \"base\"\nremote_key = \"from-remote\"\n",
+    )
+    .expect("remote toml");
+    fs::write(
+        fixture.root().join("config.yaml"),
+        "# yaml header\na: base\nremote_key: from-remote\n",
+    )
+    .expect("remote yaml");
+    fs::write(
+        fixture.root().join("config.json"),
+        "{\n    \"a\": \"base\",\n    \"remote_key\": \"from-remote\"\n}\n",
+    )
+    .expect("remote json");
+    assert_success(fixture.run_gitveil(&["seal"]), "remote seal");
+
+    // Restore local baseline state and write local-only `local_key`.
+    fixture.restore_state(snap.path());
+    fs::write(
+        fixture.root().join("config.toml"),
+        "# toml header\na = \"base\"\nlocal_key = \"from-local\"\n",
+    )
+    .expect("local toml");
+    fs::write(
+        fixture.root().join("config.yaml"),
+        "# yaml header\na: base\nlocal_key: from-local\n",
+    )
+    .expect("local yaml");
+    fs::write(
+        fixture.root().join("config.json"),
+        "{\n    \"a\": \"base\",\n    \"local_key\": \"from-local\"\n}\n",
+    )
+    .expect("local json");
+
+    let opened = assert_success(fixture.run_gitveil(&["open"]), "merge open");
+    let stdout = String::from_utf8_lossy(&opened.stdout);
+    assert!(stdout.contains("config.toml: opened"), "stdout: {stdout}");
+    assert!(stdout.contains("config.yaml: opened"), "stdout: {stdout}");
+    assert!(stdout.contains("config.json: opened"), "stdout: {stdout}");
+
+    let toml_out = fs::read_to_string(fixture.root().join("config.toml")).expect("toml");
+    assert!(toml_out.contains("# toml header"));
+    assert!(toml_out.contains("local_key = \"from-local\""));
+    assert!(toml_out.contains("remote_key = \"from-remote\""));
+
+    let yaml_out = fs::read_to_string(fixture.root().join("config.yaml")).expect("yaml");
+    assert!(yaml_out.contains("# yaml header"));
+    assert!(yaml_out.contains("local_key: from-local"));
+    assert!(yaml_out.contains("remote_key: from-remote"));
+
+    let json_out = fs::read_to_string(fixture.root().join("config.json")).expect("json");
+    assert!(json_out.contains("    \"local_key\": \"from-local\""));
+    assert!(json_out.contains("    \"remote_key\": \"from-remote\""));
+}

@@ -1,4 +1,5 @@
 use serde::de::DeserializeSeed;
+use yaml_edit::{Mapping, YamlFile, YamlNode};
 
 use super::strict::NodeSeed;
 use super::{
@@ -26,14 +27,10 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
         _ => Node::Sequence(documents),
     };
     let mut root = strip_tags(root);
-    let mut layout = Layout::new(LineEnding::detect(input), input.ends_with('\n'));
-    layout.set_preamble_comments(
-        input
-            .replace("\r\n", "\n")
-            .lines()
-            .filter(|line| line.trim_start().starts_with('#'))
-            .map(ToOwned::to_owned)
-            .collect(),
+    let mut layout = Layout::new_for_format(
+        SourceFormat::Yaml,
+        LineEnding::detect(input),
+        input.ends_with('\n'),
     );
     let (template, aliases) = scrub_lossless_template(&syntax, input, document_count)?;
     for path in aliases {
@@ -46,25 +43,187 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
 }
 
 pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError> {
-    // Every product path (parse, envelope restore, three-way layout merge)
-    // carries a template; fail closed instead of falling back to a lossy
-    // serializer, mirroring the TOML adapter.
     let Some(template) = document.layout().template() else {
         return Err(SourceError::Generate {
             format: SourceFormat::Yaml,
             reason: "YAML layout template is missing".to_owned(),
         });
     };
-    let mut output = template.body().to_owned();
-    for placeholder in template.placeholders() {
-        let node = document
-            .root()
-            .at_path(placeholder.path())
-            .ok_or_else(|| SourceError::LayoutMismatch(placeholder.path().clone()))?;
-        let rendered = render_scalar(node)?;
-        output = output.replace(placeholder.token(), &rendered);
+
+    let exact_match = template_matches_structure(template, document.root());
+    if exact_match {
+        let output = substitute_single_pass(template, document.root(), false)?;
+        return Ok(document.layout().line_ending().apply(&output).into_bytes());
+    }
+
+    // Structural change (e.g. concurrent key addition or deletion): substitute
+    // surviving placeholders into a valid CST, then reconcile the mapping via
+    // `yaml-edit` to preserve existing comments and formatting.
+    let populated = substitute_single_pass(template, document.root(), true)?;
+    let syntax = populated
+        .parse::<YamlFile>()
+        .map_err(|error| generate_error(error.to_string()))?;
+    let mut docs = syntax.documents();
+    let Some(yaml_doc) = docs.next() else {
+        return Err(generate_error("YAML CST has no document to reconcile"));
+    };
+    if docs.next().is_some() {
+        return Err(generate_error(
+            "structural reconciliation is unsupported for multi-document YAML",
+        ));
+    }
+    let Some(mapping) = yaml_doc.as_mapping() else {
+        return Err(generate_error(
+            "structural reconciliation requires a YAML mapping root",
+        ));
+    };
+    reconcile_yaml_mapping(&mapping, document.root(), &NodePath::root())?;
+    let mut output = syntax.to_string();
+    if document.layout().trailing_newline() && !output.ends_with('\n') {
+        output.push('\n');
+    } else if !document.layout().trailing_newline() {
+        while output.ends_with('\n') {
+            output.pop();
+        }
     }
     Ok(document.layout().line_ending().apply(&output).into_bytes())
+}
+
+fn template_matches_structure(template: &Template, root: &Node) -> bool {
+    if template.placeholders().is_empty() && matches!(root, Node::Scalar(Scalar::Null)) {
+        return true;
+    }
+    let mut leaf_count = 0_usize;
+    count_leaves(root, &mut leaf_count);
+    if leaf_count != template.placeholders().len() {
+        return false;
+    }
+    template.placeholders().iter().all(|placeholder| {
+        root.at_path(placeholder.path())
+            .and_then(Node::scalar)
+            .is_some()
+    })
+}
+
+fn count_leaves(node: &Node, count: &mut usize) {
+    match node {
+        Node::Mapping(values) => {
+            for value in values.values() {
+                count_leaves(value, count);
+            }
+        }
+        Node::Sequence(values) => {
+            for value in values {
+                count_leaves(value, count);
+            }
+        }
+        Node::Scalar(_) => *count += 1,
+        Node::Tagged { value, .. } => count_leaves(value, count),
+    }
+}
+
+/// Replaces all template placeholders in a single pass using byte spans from
+/// the original template body, preventing rendered secret values from ever
+/// colliding with subsequent placeholder tokens.
+fn substitute_single_pass(
+    template: &Template,
+    root: &Node,
+    allow_missing: bool,
+) -> Result<String, SourceError> {
+    let body = template.body();
+    let mut spans = Vec::with_capacity(template.placeholders().len());
+    for placeholder in template.placeholders() {
+        let Some(start) = body.find(placeholder.token()) else {
+            return Err(SourceError::LayoutMismatch(placeholder.path().clone()));
+        };
+        let end = start + placeholder.token().len();
+        let replacement = match root.at_path(placeholder.path()) {
+            Some(node) if node.scalar().is_some() => render_scalar(node)?,
+            _ if allow_missing => "null".to_owned(),
+            _ => return Err(SourceError::LayoutMismatch(placeholder.path().clone())),
+        };
+        spans.push((start, end, replacement));
+    }
+    spans.sort_by_key(|(start, _, _)| *start);
+    let mut output = String::with_capacity(body.len());
+    let mut cursor = 0_usize;
+    for (start, end, replacement) in spans {
+        if start < cursor {
+            return Err(generate_error("overlapping YAML placeholder spans"));
+        }
+        output.push_str(&body[cursor..start]);
+        output.push_str(&replacement);
+        cursor = end;
+    }
+    output.push_str(&body[cursor..]);
+    Ok(output)
+}
+
+fn reconcile_yaml_mapping(
+    mapping: &Mapping,
+    node: &Node,
+    path: &NodePath,
+) -> Result<(), SourceError> {
+    let Node::Mapping(values) = node else {
+        return Err(SourceError::LayoutMismatch(path.clone()));
+    };
+    let existing_keys: Vec<String> = mapping
+        .entries()
+        .filter_map(|entry| entry.key_node().and_then(|k| k.as_scalar().cloned()))
+        .map(|scalar| scalar.as_string())
+        .collect();
+    for key in &existing_keys {
+        if !values.contains_key(key) {
+            mapping.remove(key.as_str());
+        }
+    }
+    for entry in mapping.entries() {
+        let Some(key) = entry
+            .key_node()
+            .and_then(|k| k.as_scalar().cloned())
+            .map(|s| s.as_string())
+        else {
+            continue;
+        };
+        let Some(target) = values.get(&key) else {
+            continue;
+        };
+        let child_path = path.child_key(&key);
+        if let Some(value_node) = entry.value_node() {
+            if let (Some(child_map), Node::Mapping(_)) = (value_node.as_mapping(), target) {
+                reconcile_yaml_mapping(child_map, target, &child_path)?;
+            } else if value_node.as_scalar().is_none() || target.scalar().is_none() {
+                mapping.set(key.as_str(), node_to_yaml_edit(target)?);
+            }
+        }
+    }
+    for (key, child) in values {
+        if !existing_keys.contains(key) {
+            mapping.set(key.as_str(), node_to_yaml_edit(child)?);
+        }
+    }
+    Ok(())
+}
+
+fn node_to_yaml_edit(node: &Node) -> Result<YamlNode, SourceError> {
+    let value = to_yaml_value(node)?;
+    let rendered =
+        yaml_serde::to_string(&value).map_err(|error| generate_error(error.to_string()))?;
+    let file = rendered
+        .parse::<YamlFile>()
+        .map_err(|error| generate_error(error.to_string()))?;
+    let doc = file
+        .document()
+        .ok_or_else(|| generate_error("could not build YAML node"))?;
+    if let Some(mapping) = doc.as_mapping() {
+        Ok(YamlNode::Mapping(mapping))
+    } else if let Some(sequence) = doc.as_sequence() {
+        Ok(YamlNode::Sequence(sequence))
+    } else if let Some(scalar) = doc.as_scalar() {
+        Ok(YamlNode::Scalar(scalar))
+    } else {
+        Err(generate_error("unsupported YAML node"))
+    }
 }
 
 fn strip_tags(node: Node) -> Node {
@@ -81,9 +240,9 @@ fn strip_tags(node: Node) -> Node {
     }
 }
 
-fn validate_lossless_syntax(input: &str) -> Result<yaml_edit::YamlFile, SourceError> {
+fn validate_lossless_syntax(input: &str) -> Result<YamlFile, SourceError> {
     let file = input
-        .parse::<yaml_edit::YamlFile>()
+        .parse::<YamlFile>()
         .map_err(|error| SourceError::Parse {
             format: SourceFormat::Yaml,
             reason: error.to_string(),
@@ -106,7 +265,7 @@ struct YamlReplacement {
 }
 
 fn scrub_lossless_template(
-    file: &yaml_edit::YamlFile,
+    file: &YamlFile,
     input: &str,
     document_count: usize,
 ) -> Result<(Template, Vec<NodePath>), SourceError> {
@@ -161,7 +320,7 @@ fn scrub_lossless_template(
 }
 
 fn walk_yaml_mapping(
-    mapping: &yaml_edit::Mapping,
+    mapping: &Mapping,
     path: &NodePath,
     replacements: &mut Vec<YamlReplacement>,
     references: &mut Vec<NodePath>,
@@ -213,7 +372,7 @@ fn walk_yaml_sequence(
 }
 
 fn walk_yaml_node(
-    node: &yaml_edit::YamlNode,
+    node: &YamlNode,
     path: &NodePath,
     replacements: &mut Vec<YamlReplacement>,
     references: &mut Vec<NodePath>,
@@ -283,6 +442,7 @@ fn to_yaml_value(node: &Node) -> Result<yaml_serde::Value, SourceError> {
         Node::Scalar(Scalar::Integer(value)) => value
             .parse::<i64>()
             .map(yaml_serde::Number::from)
+            .or_else(|_| value.parse::<u64>().map(yaml_serde::Number::from))
             .map(yaml_serde::Value::Number)
             .map_err(|error| generate_error(error.to_string())),
         Node::Scalar(Scalar::Float(value)) => value

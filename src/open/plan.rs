@@ -190,7 +190,8 @@ fn merge_documents(
         }
     }
 
-    let residual = choose_residual_layout(local, remote, baseline, conflicts);
+    let structural_diff = local_keys != remote_keys;
+    let residual = choose_residual_layout(local, remote, baseline, structural_diff, conflicts);
     let layout = assemble_layout(&merged, residual, local, remote);
     let root = Node::Mapping(
         merged
@@ -268,6 +269,7 @@ fn choose_residual_layout(
     local: &SourceDocument,
     remote: &SourceDocument,
     baseline: Option<&BaselineRecord>,
+    structural_diff: bool,
     conflicts: &mut Vec<OpenConflict>,
 ) -> Layout {
     let local_residual = residual_layout(local);
@@ -282,6 +284,13 @@ fn choose_residual_layout(
         return remote_residual;
     }
     if baseline.residual_layout_matches(remote) {
+        return local_residual;
+    }
+    // For CST-backed template formats (TOML/YAML), concurrent additions or
+    // deletions of different keys inevitably change both sides' templates.
+    // Keep the local template so the CST generator reconciles the merged keys
+    // without raising a spurious layout conflict.
+    if structural_diff && local.layout().template().is_some() {
         return local_residual;
     }
     conflicts.push(OpenConflict::Layout);
@@ -548,9 +557,8 @@ mod tests {
                     .expect("generate")
             )
             .expect("utf-8"),
-            // The JSON generator normalizes sequence roots; what matters is
-            // that the remote document (data and layout) won wholesale.
-            "[\n  1,\n  2,\n  3\n]"
+            // Compact JSON formatting is preserved when the remote document wins.
+            "[1,2,3]"
         );
     }
 }

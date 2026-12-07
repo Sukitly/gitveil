@@ -16,11 +16,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::config::SourceFormat;
 use crate::envelope::CiphertextEnvelope;
-use crate::source::{DotenvLayout, Layout, Node, SourceDocument};
+use crate::source::{DotenvLayout, FormatLayout, Layout, Node, SourceDocument};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const SALT_BYTES: usize = 32;
 const KEY_DOMAIN: &[u8] = b"gitveil-baseline-key-v1";
 const LAYOUT_DOMAIN: &[u8] = b"gitveil-baseline-layout-v1";
@@ -75,12 +74,19 @@ fn units_of(document: &SourceDocument) -> Vec<(String, UnitView<'_>)> {
 /// comments. For non-dotenv formats the whole layout is residual.
 pub(crate) fn residual_layout(document: &SourceDocument) -> Layout {
     let layout = document.layout();
-    if document.format() == SourceFormat::Dotenv {
-        let mut residual = Layout::new(layout.line_ending(), layout.trailing_newline());
-        residual.set_preamble_comments(layout.preamble_comments().to_vec());
-        residual
-    } else {
-        layout.clone()
+    match layout.format_layout() {
+        FormatLayout::Dotenv {
+            trailing_comments, ..
+        } => {
+            let mut residual = Layout::new_for_format(
+                document.format(),
+                layout.line_ending(),
+                layout.trailing_newline(),
+            );
+            residual.set_trailing_comments(trailing_comments.clone());
+            residual
+        }
+        _ => layout.clone(),
     }
 }
 

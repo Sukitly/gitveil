@@ -107,7 +107,12 @@ fn open_entry(
                     format!("rendered plaintext does not re-parse at {path}: {error}"),
                 )
             })?;
-            if !written.semantic_eq(document) {
+            let preserved = if entry.format() == crate::config::SourceFormat::Dotenv {
+                written.semantic_eq(document)
+            } else {
+                written.data_eq(document)
+            };
+            if !preserved {
                 return Err(GitveilError::new(
                     ErrorCategory::Integrity,
                     format!("rendered plaintext changed semantics at {path}"),
