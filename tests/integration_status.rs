@@ -334,7 +334,7 @@ fn status_reports_conflict_markers_in_the_ciphertext() {
     write(
         &fixture,
         "secret.env.gitveil",
-        "<<<<<<< HEAD\ngitveil_v1_dotenv: {}\n=======\nother\n>>>>>>> branch\n",
+        "<<<<<<< HEAD\n{\"version\":2}\n=======\nother\n>>>>>>> branch\n",
     );
     let (code, stdout) = status_line(&fixture);
     assert_eq!(code, Some(1));

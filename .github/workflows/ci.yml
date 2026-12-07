@@ -123,17 +123,6 @@ jobs:
           checksum: true
           fallback: none
 
-      - name: Fetch checksum-pinned test sidecars
-        run: |
-          sops_bin="$(./scripts/fetch-test-sops.py)"
-          age_keygen_bin="$(./scripts/fetch-test-age-keygen.py)"
-          age_keygen_archive="$(./scripts/fetch-test-age-keygen.py --print-archive)"
-          {
-            echo "SOPS_BIN=$sops_bin"
-            echo "AGE_KEYGEN_BIN=$age_keygen_bin"
-            echo "AGE_KEYGEN_ARCHIVE=$age_keygen_archive"
-          } >> "$GITHUB_ENV"
-
       - name: Run native host tests
         run: cargo nextest run --profile ci-host --all-features --locked --no-tests fail
 
@@ -145,7 +134,4 @@ jobs:
           ./scripts/build-release-archive.py \
             --skip-build \
             --binary target/release/gitveil \
-            --sops-bin "$SOPS_BIN" \
-            --age-keygen-bin "$AGE_KEYGEN_BIN" \
-            --age-keygen-archive "$AGE_KEYGEN_ARCHIVE" \
             --output-dir target/package-test

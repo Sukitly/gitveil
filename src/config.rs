@@ -13,8 +13,6 @@ pub enum SourceFormat {
 }
 
 impl SourceFormat {
-    pub(crate) const ALL: [Self; 4] = [Self::Dotenv, Self::Json, Self::Yaml, Self::Toml];
-
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Dotenv => "dotenv",

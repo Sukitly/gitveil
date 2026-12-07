@@ -115,10 +115,10 @@ pub struct CipherSummary {
 impl CipherSummary {
     pub fn from_envelope(envelope: &CiphertextEnvelope) -> Self {
         let mut units: BTreeMap<String, String> = BTreeMap::new();
-        for (path, leaf) in envelope.leaf_ciphertexts() {
-            let unit = unit_of(path);
+        for (path, leaf) in envelope.leaf_entries() {
+            let unit = path.top_level_unit();
             let entry = units.entry(unit.to_owned()).or_default();
-            entry.push_str(path);
+            entry.push_str(&path.canonical_key());
             entry.push('=');
             entry.push_str(leaf);
             entry.push('\n');
@@ -141,18 +141,6 @@ impl CipherSummary {
             layout: String::new(),
         }
     }
-}
-
-/// Maps a leaf path rendered by `NodePath::Display` onto its top-level unit.
-///
-/// Keys containing `.` in nested formats may be attributed to a parent unit;
-/// that only widens change detection, never narrows it.
-fn unit_of(path: &str) -> &str {
-    if path.starts_with('[') || path == "$" {
-        return BaselineRecord::ROOT_UNIT;
-    }
-    let end = path.find(['.', '[']).unwrap_or(path.len());
-    &path[..end]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

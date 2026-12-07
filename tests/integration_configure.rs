@@ -53,7 +53,7 @@ fn init_preserves_recipient_order_without_echoing_or_writing_unrelated_state() {
     );
 
     let value = manifest(fixture.root());
-    assert_eq!(value["version"], 1);
+    assert_eq!(value["version"], 2);
     assert_eq!(
         value["recipientPolicies"]["team"]["age"],
         serde_json::json!([fixture.recipient(), second])
@@ -267,7 +267,7 @@ fn concurrent_init_publishes_exactly_one_manifest() {
     ];
     codes.sort();
     assert_eq!(codes, [Some(0), Some(1)]);
-    assert_eq!(manifest(fixture.root())["version"], 1);
+    assert_eq!(manifest(fixture.root())["version"], 2);
 }
 
 #[test]
@@ -633,7 +633,7 @@ fn multiple_policies_require_an_explicit_valid_selection() {
     fs::write(
         fixture.root().join(".gitveilrc.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 1,
+            "version": 2,
             "recipientPolicies": {
                 "team": { "age": [fixture.recipient()] },
                 "prod": { "age": [second] }
@@ -674,7 +674,7 @@ fn manifest_without_recipient_policies_is_rejected_before_ignore_writes() {
     let fixture = GitFixture::new();
     fs::write(
         fixture.root().join(".gitveilrc.json"),
-        br#"{ "version": 1, "recipientPolicies": {}, "files": [] }"#,
+        br#"{ "version": 2, "recipientPolicies": {}, "files": [] }"#,
     )
     .expect("empty-policy manifest");
     let output = add(&fixture, ".env", "dotenv");

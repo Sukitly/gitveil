@@ -120,7 +120,7 @@ fail() {{
 
 usage() {{
     cat <<'USAGE'
-Install Gitveil and its private SOPS and age-keygen sidecars.
+Install Gitveil.
 
 Usage: gitveil-installer.sh [--prefix PATH]
 
@@ -258,10 +258,6 @@ verify_file() {{
 
 "$payload/bin/gitveil" --version >/dev/null 2>&1 \
     || fail "Gitveil executable validation failed"
-"$payload/libexec/gitveil/sops" --disable-version-check --version >/dev/null 2>&1 \
-    || fail "SOPS sidecar validation failed"
-"$payload/libexec/gitveil/age-keygen" --version >/dev/null 2>&1 \
-    || fail "age-keygen sidecar validation failed"
 
 preflight_file() {{
     relative=$1

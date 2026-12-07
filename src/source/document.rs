@@ -203,6 +203,35 @@ impl NodePath {
     pub(crate) fn segments(&self) -> &[PathSegment] {
         &self.0
     }
+
+    /// Unambiguous canonical encoding of the path segments (`$/k:.../i:...`),
+    /// immune to keys containing `.`, `[`, `/`, or `~`.
+    pub fn canonical_key(&self) -> String {
+        let mut encoded = String::from("$");
+        for segment in &self.0 {
+            encoded.push('/');
+            match segment {
+                PathSegment::Key(key) => {
+                    encoded.push_str("k:");
+                    encoded.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                }
+                PathSegment::Index(index) => {
+                    encoded.push_str("i:");
+                    encoded.push_str(&index.to_string());
+                }
+            }
+        }
+        encoded
+    }
+
+    /// Top-level synchronization unit key, or `"$"` when the root is not a
+    /// mapping.
+    pub fn top_level_unit(&self) -> &str {
+        match self.0.first() {
+            Some(PathSegment::Key(key)) => key.as_str(),
+            _ => "$",
+        }
+    }
 }
 
 impl fmt::Display for NodePath {

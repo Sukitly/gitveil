@@ -5,13 +5,18 @@ use gitveil::path::ManagedPath;
 use gitveil::profile::ProfileName;
 
 fn recipient(seed: u8) -> String {
-    let hrp = Hrp::parse("age").expect("valid age recipient HRP");
-    bech32::encode::<Bech32>(hrp, &[seed; 32]).expect("valid test recipient")
+    let mut bytes = [0_u8; 32];
+    bytes.fill(seed.max(1));
+    let encoded = bech32::encode::<Bech32>(Hrp::parse_unchecked("AGE-SECRET-KEY-PQ-"), &bytes)
+        .expect("encode pq identity")
+        .to_uppercase();
+    let identity: age::pq::Identity = encoded.parse().expect("valid pq identity");
+    identity.to_public().to_string()
 }
 
 fn manifest_json(files: &str, policies: &str) -> Vec<u8> {
     format!(
-        "{{\n  \"version\": 1,\n  \"recipientPolicies\": {{{policies}}},\n  \"files\": [{files}]\n}}"
+        "{{\n  \"version\": 2,\n  \"recipientPolicies\": {{{policies}}},\n  \"files\": [{files}]\n}}"
     )
     .into_bytes()
 }
@@ -184,10 +189,11 @@ fn rejects_legacy_unknown_version_and_incomplete_schemas() {
     for input in [
         // A legacy recipient-less manifest must not fall back to .sops.yaml.
         br#"{ "files": [ { "path": "a.env", "format": "dotenv" } ] }"#.as_slice(),
-        br#"{ "version": 2, "recipientPolicies": {}, "files": [] }"#.as_slice(),
-        br#"{ "version": 1, "files": [] }"#.as_slice(),
-        br#"{ "version": 1, "recipientPolicies": {} }"#.as_slice(),
-        br#"{ "version": 1, "recipientPolicies": {}, "files": [], "extra": true }"#.as_slice(),
+        br#"{ "version": 1, "recipientPolicies": {}, "files": [] }"#.as_slice(),
+        br#"{ "version": 3, "recipientPolicies": {}, "files": [] }"#.as_slice(),
+        br#"{ "version": 2, "files": [] }"#.as_slice(),
+        br#"{ "version": 2, "recipientPolicies": {} }"#.as_slice(),
+        br#"{ "version": 2, "recipientPolicies": {}, "files": [], "extra": true }"#.as_slice(),
         b"not json".as_slice(),
     ] {
         assert!(Manifest::parse(input).is_err(), "must reject: {input:?}");

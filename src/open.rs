@@ -6,7 +6,6 @@ use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::seal::decrypt_source;
-use crate::sops::SopsClient;
 use crate::source::{SourceDocument, SourceError, parse};
 use crate::workspace::Workspace;
 
@@ -40,20 +39,20 @@ pub(crate) fn open(
 ) -> Result<Vec<OpenReport>> {
     let entries = workspace.entries(paths, profile)?;
     let _lock = workspace.lock()?;
-    let sops = workspace.sops()?;
+    let identities = workspace.identities();
     let store = workspace.baseline_store();
     Ok(entries
         .into_iter()
         .map(|entry| OpenReport {
             path: entry.path().clone(),
-            result: open_entry(workspace, &sops, store.as_ref(), &entry),
+            result: open_entry(workspace, identities.as_deref(), store.as_ref(), &entry),
         })
         .collect())
 }
 
 fn open_entry(
     workspace: &Workspace,
-    sops: &SopsClient,
+    identities: std::result::Result<&[age::pq::Identity], &GitveilError>,
     store: Option<&BaselineStore>,
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<OpenOutcome> {
@@ -70,17 +69,18 @@ fn open_entry(
             format!("{cipher_path} contains merge conflict markers; run gitveil resolve first"),
         ));
     }
-    let format = CiphertextEnvelope::detect_format(&ciphertext)
+    let envelope = CiphertextEnvelope::parse_any(&ciphertext)
         .map_err(|error| GitveilError::ciphertext(&cipher_path, &error.to_string()))?;
-    if format != entry.format() {
+    if envelope.format() != entry.format() {
         return Err(GitveilError::configuration(format!(
-            "{cipher_path} carries format {format} but the manifest declares {}",
+            "{cipher_path} carries format {} but the manifest declares {}",
+            envelope.format(),
             entry.format()
         )));
     }
-    let envelope = CiphertextEnvelope::parse(&ciphertext, entry.format())
-        .map_err(|error| GitveilError::ciphertext(&cipher_path, &error.to_string()))?;
-    let remote = decrypt_source(sops, &ciphertext, entry)?;
+    let identities =
+        identities.map_err(|error| GitveilError::new(error.category(), error.to_string()))?;
+    let remote = decrypt_source(identities, &ciphertext, entry)?;
     let local = match workspace.read(path)? {
         None => None,
         Some(bytes) => Some(parse(entry.format(), &bytes).map_err(|error| match error {
@@ -101,10 +101,6 @@ fn open_entry(
             let bytes = document
                 .generate()
                 .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?;
-            // The baseline must describe what a later `status` will parse
-            // from disk, and the rendered bytes must faithfully re-parse;
-            // both are enforced by reading the result back through the
-            // parser before it is recorded.
             let written = parse(entry.format(), &bytes).map_err(|error| {
                 GitveilError::new(
                     ErrorCategory::Integrity,
@@ -125,7 +121,6 @@ fn open_entry(
     if !outcome.conflicts.is_empty() {
         return Ok(OpenOutcome::Conflicts(outcome.conflicts));
     }
-    // Successful, conflict-free open: record the synchronized state.
     if let Some(store) = store {
         let synced = match (&final_document, &local) {
             (Some(document), _) => Some(document),

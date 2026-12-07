@@ -1,11 +1,12 @@
-//! `gitveil seal`: plaintext → incremental ciphertext.
+//! `gitveil seal`: plaintext → incremental post-quantum ciphertext.
 
 use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
-use crate::envelope::{CiphertextEnvelope, DecryptedEnvelope};
-use crate::error::{ErrorCategory, GitveilError, Result, SecretBytes};
+use crate::crypto;
+use crate::envelope::CiphertextEnvelope;
+use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
-use crate::sops::{SopsClient, SopsFailure};
+use crate::recipient::RecipientSetDiff;
 use crate::source::{SourceDocument, parse};
 use crate::workspace::Workspace;
 
@@ -13,7 +14,6 @@ mod plan;
 
 pub(crate) use plan::ciphertext_has_conflict_markers;
 
-use crate::recipient::RecipientSetDiff;
 use plan::{SealAction, plan_seal, resembles_envelope, result_matches};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,20 +36,20 @@ pub(crate) fn seal(
 ) -> Result<Vec<SealReport>> {
     let entries = workspace.entries(paths, profile)?;
     let _lock = workspace.lock()?;
-    let sops = workspace.sops()?;
+    let identities = workspace.identities();
     let store = workspace.baseline_store();
     Ok(entries
         .into_iter()
         .map(|entry| SealReport {
             path: entry.path().clone(),
-            result: seal_entry(workspace, &sops, store.as_ref(), &entry),
+            result: seal_entry(workspace, identities.as_deref(), store.as_ref(), &entry),
         })
         .collect())
 }
 
 fn seal_entry(
     workspace: &Workspace,
-    sops: &SopsClient,
+    identities: std::result::Result<&[age::pq::Identity], &GitveilError>,
     store: Option<&BaselineStore>,
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<SealOutcome> {
@@ -81,16 +81,16 @@ fn seal_entry(
     let baseline_envelope = baseline_bytes
         .as_deref()
         .map(|bytes| {
-            let format = CiphertextEnvelope::detect_format(bytes)
+            let envelope = CiphertextEnvelope::parse_any(bytes)
                 .map_err(|error| GitveilError::ciphertext(&cipher_path, &error.to_string()))?;
-            if format != entry.format() {
+            if envelope.format() != entry.format() {
                 return Err(GitveilError::configuration(format!(
-                    "{cipher_path} carries format {format} but the manifest declares {}",
+                    "{cipher_path} carries format {} but the manifest declares {}",
+                    envelope.format(),
                     entry.format()
                 )));
             }
-            CiphertextEnvelope::parse(bytes, entry.format())
-                .map_err(|error| GitveilError::ciphertext(&cipher_path, &error.to_string()))
+            Ok(envelope)
         })
         .transpose()?;
     // Seal is a data command and never changes authorization: any recipient
@@ -108,12 +108,16 @@ fn seal_entry(
         // there blocks encrypting new files to a possibly tampered policy.
         None => ensure_policy_ciphertexts_aligned(workspace, entry)?,
     }
+
+    let identities =
+        identities.map_err(|error| GitveilError::new(error.category(), error.to_string()))?;
+
     // The incremental edit path requires decrypting the existing ciphertext,
     // so an unavailable identity fails here without touching any file; seal
     // never blindly rebuilds ciphertext it cannot read.
     let baseline_document = baseline_bytes
         .as_deref()
-        .map(|bytes| decrypt_source(sops, bytes, entry))
+        .map(|bytes| decrypt_source(identities, bytes, entry))
         .transpose()?;
     let action = plan_seal(&desired, baseline_document.as_ref());
 
@@ -126,23 +130,17 @@ fn seal_entry(
         })
     };
     let ciphertext = match action {
-        SealAction::EncryptNew => sops.encrypt_new(
-            &desired_envelope(&desired, path)?,
-            path,
-            entry.recipient_policy(),
-        )?,
+        SealAction::EncryptNew => crypto::encrypt_new(&desired, entry.recipient_policy())?,
         SealAction::PreserveBaseline => {
             // Aligned and semantically unchanged: byte-idempotent.
             update_baseline(store, entry, &desired, baseline_ciphertext()?)?;
             return Ok(SealOutcome::Unchanged);
         }
-        SealAction::EditExisting => sops.edit(
-            baseline_ciphertext()?,
-            &desired_envelope(&desired, path)?,
-            path,
-        )?,
+        SealAction::EditExisting => {
+            crypto::edit_existing(baseline_ciphertext()?, &desired, identities)?
+        }
     };
-    verify_result(sops, &ciphertext, &desired, entry)?;
+    verify_result(identities, &ciphertext, &desired, entry)?;
     workspace.write_ciphertext(&cipher_path, &ciphertext)?;
     update_baseline(store, entry, &desired, &ciphertext)?;
     Ok(SealOutcome::Sealed)
@@ -219,34 +217,17 @@ fn update_baseline(
     store.save(entry.path(), &record)
 }
 
-fn desired_envelope(source: &SourceDocument, path: &ManagedPath) -> Result<SecretBytes> {
-    DecryptedEnvelope::from_source(source)
-        .and_then(|envelope| envelope.to_yaml())
-        .map(SecretBytes::new)
-        .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))
-}
-
 pub(crate) fn decrypt_source(
-    sops: &SopsClient,
+    identities: &[age::pq::Identity],
     ciphertext: &[u8],
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<SourceDocument> {
-    let decrypted = sops.decrypt(ciphertext, entry.path()).map_err(|failure| {
-        let category = match failure {
-            SopsFailure::IdentityUnavailable => ErrorCategory::IdentityUnavailable,
-            SopsFailure::Integrity => ErrorCategory::Integrity,
-            SopsFailure::Configuration => ErrorCategory::Configuration,
-            SopsFailure::Execution => ErrorCategory::Process,
-        };
-        GitveilError::new(category, format!("SOPS decrypt failed at {}", entry.path()))
-    })?;
-    DecryptedEnvelope::from_yaml(decrypted.as_slice(), entry.format())
-        .and_then(DecryptedEnvelope::into_source)
-        .map_err(|error| GitveilError::ciphertext(entry.path(), &error.to_string()))
+    let (document, _, _) = crypto::decrypt(ciphertext, entry.format(), identities)?;
+    Ok(document)
 }
 
 fn verify_result(
-    sops: &SopsClient,
+    identities: &[age::pq::Identity],
     ciphertext: &[u8],
     desired: &SourceDocument,
     entry: &ResolvedManifestEntry<'_>,
@@ -254,12 +235,12 @@ fn verify_result(
     let envelope = CiphertextEnvelope::parse(ciphertext, entry.format())
         .map_err(|error| GitveilError::ciphertext(entry.path(), &error.to_string()))?;
     verify_recipient_policy(&envelope, entry)?;
-    let actual = decrypt_source(sops, ciphertext, entry)?;
+    let actual = decrypt_source(identities, ciphertext, entry)?;
     if !result_matches(desired, &actual) {
         return Err(GitveilError::new(
             ErrorCategory::Integrity,
             format!(
-                "SOPS result does not match desired source at {}",
+                "encrypted result does not match desired source at {}",
                 entry.path()
             ),
         ));
@@ -277,7 +258,7 @@ fn verify_recipient_policy(
     Err(GitveilError::new(
         ErrorCategory::Integrity,
         format!(
-            "SOPS result recipients do not match policy {} at {}",
+            "encrypted result recipients do not match policy {} at {}",
             entry.recipient_policy().name(),
             entry.path()
         ),

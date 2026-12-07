@@ -1,15 +1,14 @@
-//! `gitveil resolve`: key-wise three-way merge for ciphertext files left in
-//! a Git merge conflict. Reads the clean stage 1/2/3 blobs from the index
-//! (read-only plumbing), never touches the index itself.
+//! `gitveil resolve`: three-way semantic merge of conflicted ciphertext
+//! files using Git index stages 1 (base), 2 (ours), and 3 (theirs).
 
 use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
-use crate::envelope::{CiphertextEnvelope, DecryptedEnvelope};
-use crate::error::{ErrorCategory, GitveilError, Result, SecretBytes};
+use crate::crypto;
+use crate::envelope::CiphertextEnvelope;
+use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy};
 use crate::seal::decrypt_source;
-use crate::sops::SopsClient;
 use crate::source::{Layout, LineEnding, Node, NodePath, SourceDocument};
 use crate::workspace::Workspace;
 
@@ -21,9 +20,10 @@ const MARKER_SIZE: usize = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ResolveOutcome {
-    /// The merge was completed; ciphertext and plaintext were rewritten.
-    /// `data_key_rotated` reports that policy-removed recipients were
-    /// excluded from the merged envelope under a fresh data key;
+    /// Clean three-way merge: working ciphertext and plaintext both hold the
+    /// merged result; the user reviews and runs `git add`.
+    /// `data_key_rotated` reports that policy-removed recipients were excluded
+    /// from the merged content by re-encrypting under a fresh data key;
     /// `recipient_drift` reports pending additions for `gitveil recipient`.
     Resolved {
         data_key_rotated: bool,
@@ -44,7 +44,7 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
     let repository = workspace.require_repository()?;
     let entries = workspace.entries(paths, None)?;
     let _lock = workspace.lock()?;
-    let sops = workspace.sops()?;
+    let identities = workspace.identities()?;
     let store = workspace.baseline_store();
     let mut reports = Vec::new();
     for entry in entries {
@@ -59,7 +59,7 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
             path: entry.path().clone(),
             result: resolve_entry(
                 workspace,
-                &sops,
+                &identities,
                 store.as_ref(),
                 &entry,
                 base.as_deref(),
@@ -79,7 +79,7 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
 
 fn resolve_entry(
     workspace: &Workspace,
-    sops: &SopsClient,
+    identities: &[age::pq::Identity],
     store: Option<&BaselineStore>,
     entry: &ResolvedManifestEntry<'_>,
     base: Option<&[u8]>,
@@ -89,11 +89,11 @@ fn resolve_entry(
     let path = entry.path();
     let cipher_path = entry.ciphertext_path();
     let base_document = match base {
-        Some(bytes) => decrypt_stage(sops, bytes, entry, "base")?,
+        Some(bytes) => decrypt_stage(identities, bytes, entry, "base")?,
         None => empty_document(entry),
     };
-    let ours_document = decrypt_stage(sops, ours, entry, "ours")?;
-    let theirs_document = decrypt_stage(sops, theirs, entry, "theirs")?;
+    let ours_document = decrypt_stage(identities, ours, entry, "ours")?;
+    let theirs_document = decrypt_stage(identities, theirs, entry, "theirs")?;
     match plan_merge(
         &base_document,
         &ours_document,
@@ -103,10 +103,6 @@ fn resolve_entry(
     .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?
     {
         MergePlan::Merged(merged) => {
-            let desired = DecryptedEnvelope::from_source(&merged)
-                .and_then(|envelope| envelope.to_yaml())
-                .map(SecretBytes::new)
-                .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
             // Resolve is a data command: it never extends access. The merged
             // content (which includes theirs-side values) is encrypted to the
             // intersection of the ours-side envelope set and the policy, so a
@@ -141,14 +137,14 @@ fn resolve_entry(
                         format!("narrowed recipient set is invalid at {path}: {error}"),
                     )
                 })?;
-                sops.encrypt_new(&desired, path, &narrowed)?
+                crypto::encrypt_new(&merged, &narrowed)?
             } else {
-                sops.edit(ours, &desired, path)?
+                crypto::edit_existing(ours, &merged, identities)?
             };
             let envelope = CiphertextEnvelope::parse(&ciphertext, entry.format())
                 .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
             verify_recipients_exact(&envelope, &target, path)?;
-            let verified = decrypt_source(sops, &ciphertext, entry)?;
+            let verified = decrypt_source(identities, &ciphertext, entry)?;
             if !verified.semantic_eq(&merged) {
                 return Err(GitveilError::new(
                     ErrorCategory::Integrity,
@@ -181,9 +177,6 @@ fn resolve_entry(
             path: node,
             document,
         } => {
-            // Normalize the working ciphertext to the valid local side so a
-            // later `seal` has an incremental baseline, then hand the
-            // conflict document to the user through the plaintext file.
             workspace.write_ciphertext(&cipher_path, ours)?;
             workspace.write_plaintext(path, document.as_slice())?;
             Ok(ResolveOutcome::ConflictWritten(node))
@@ -191,9 +184,6 @@ fn resolve_entry(
     }
 }
 
-/// The merged envelope's recipient set must equal the computed narrowed
-/// target exactly: nothing outside the ours envelope, nothing the policy
-/// already removed.
 fn verify_recipients_exact(
     envelope: &CiphertextEnvelope,
     target: &[AgeRecipient],
@@ -217,7 +207,7 @@ fn verify_recipients_exact(
 }
 
 fn decrypt_stage(
-    sops: &SopsClient,
+    identities: &[age::pq::Identity],
     ciphertext: &[u8],
     entry: &ResolvedManifestEntry<'_>,
     stage: &str,
@@ -228,7 +218,7 @@ fn decrypt_stage(
             &format!("invalid {stage} ciphertext: {error}"),
         )
     })?;
-    decrypt_source(sops, ciphertext, entry)
+    decrypt_source(identities, ciphertext, entry)
 }
 
 fn empty_document(entry: &ResolvedManifestEntry<'_>) -> SourceDocument {

@@ -8,7 +8,6 @@ use crate::identity;
 use crate::open::{OpenOutcome, open};
 use crate::recipients::{self, ManifestDisposition, PolicyDelta, RecipientFileOutcome};
 use crate::resolve::{ResolveOutcome, resolve};
-use crate::runtime::{read_editor_token, run_internal_editor};
 use crate::seal::{SealOutcome, seal};
 use crate::status::status;
 use crate::verify::verify;
@@ -17,10 +16,10 @@ use crate::workspace::Workspace;
 const AFTER_HELP: &str = "\
 Examples:
   gitveil identity generate
-  gitveil init --recipient age1...
+  gitveil init --recipient age1pq1...
   gitveil add .env --format dotenv
-  gitveil recipient add age1...
-  gitveil recipient remove --policy team age1...
+  gitveil recipient add age1pq1...
+  gitveil recipient remove --policy team fp:...
   gitveil open
   gitveil seal --profile dev
   gitveil seal packages/service/.env
@@ -54,8 +53,8 @@ enum Command {
         /// Name of the initial recipient policy
         #[arg(long, default_value = "default", value_name = "POLICY")]
         policy: String,
-        /// Public age X25519 recipient authorized to decrypt (repeatable)
-        #[arg(long, required = true, action = clap::ArgAction::Append, value_name = "AGE_RECIPIENT")]
+        /// Post-quantum age recipient (`age1pq1...`) authorized to decrypt (repeatable)
+        #[arg(long, required = true, action = clap::ArgAction::Append, value_name = "AGE_PQ_RECIPIENT")]
         recipient: Vec<String>,
     },
     /// Register plaintext paths and install their Gitignore protection
@@ -113,51 +112,41 @@ enum Command {
         /// Manifest paths to resolve (defaults to every conflicted file)
         paths: Vec<String>,
     },
-    #[command(hide = true)]
-    SopsEditor {
-        #[arg(long)]
-        endpoint: String,
-        #[arg(long)]
-        token_file: PathBuf,
-        #[arg(long)]
-        runtime: PathBuf,
-        target: PathBuf,
-    },
 }
 
 #[derive(Debug, Subcommand)]
 enum RecipientCommand {
-    /// Grant decryption to the named public age recipients
+    /// Grant decryption to the named post-quantum age recipients (`age1pq1...`)
     Add {
         /// Named recipient policy (inferred only when exactly one exists)
         #[arg(long, value_name = "POLICY")]
         policy: Option<String>,
-        /// Public age X25519 recipients to authorize
-        #[arg(required = true, value_name = "AGE_RECIPIENT")]
+        /// Post-quantum age recipients (`age1pq1...`) to authorize
+        #[arg(required = true, value_name = "AGE_PQ_RECIPIENT")]
         recipients: Vec<String>,
     },
-    /// Revoke the named recipients and rotate each affected file's data key
+    /// Revoke the named recipients (`age1pq1...` or `fp:...`) and rotate each file's data key
     Remove {
         /// Named recipient policy (inferred only when exactly one exists)
         #[arg(long, value_name = "POLICY")]
         policy: Option<String>,
-        /// Public age X25519 recipients to revoke
-        #[arg(required = true, value_name = "AGE_RECIPIENT")]
+        /// Post-quantum age recipients (`age1pq1...`) or fingerprints (`fp:...`) to revoke
+        #[arg(required = true, value_name = "RECIPIENT_OR_FP")]
         recipients: Vec<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum IdentityCommand {
-    /// Generate one native age identity without replacing an existing file
+    /// Generate one post-quantum age identity without replacing an existing file
     Generate {
-        /// Identity file to create (defaults to `SOPS_AGE_KEY_FILE` or the platform default key file)
+        /// Identity file to create (defaults to `GITVEIL_IDENTITY_FILE` or the platform default)
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
-    /// Print public recipients derived from one selected native age identity file
+    /// Print public recipients derived from one selected post-quantum age identity file
     Recipients {
-        /// Identity file to read (defaults to `SOPS_AGE_KEY_FILE` or the platform default key file)
+        /// Identity file to read (defaults to `GITVEIL_IDENTITY_FILE` or the platform default)
         #[arg(long, value_name = "PATH")]
         identity: Option<PathBuf>,
     },
@@ -241,10 +230,8 @@ pub const fn error_exit_code(category: ErrorCategory) -> u8 {
 pub fn run(cli: Cli) -> Result<RunOutcome> {
     let current = std::env::current_dir()
         .map_err(|error| GitveilError::io("read current directory", None, &error))?;
-    let gitveil_binary = std::env::current_exe()
-        .map_err(|error| GitveilError::io("resolve current executable", None, &error))?;
     match cli.command {
-        Command::Identity { command } => run_identity(&current, &gitveil_binary, command),
+        Command::Identity { command } => run_identity(&current, command),
         Command::Init { policy, recipient } => run_initialize(&current, &policy, &recipient),
         Command::Add {
             format,
@@ -258,28 +245,12 @@ pub fn run(cli: Cli) -> Result<RunOutcome> {
             profile.as_deref(),
             recipient_policy.as_deref(),
         ),
-        Command::Recipient { command } => run_recipient(&current, &gitveil_binary, command),
-        Command::Open { profile, paths } => {
-            run_open(&current, &gitveil_binary, &paths, profile.as_deref())
-        }
-        Command::Seal { profile, paths } => {
-            run_seal(&current, &gitveil_binary, &paths, profile.as_deref())
-        }
-        Command::Status { profile, paths } => {
-            run_status(&current, &gitveil_binary, &paths, profile.as_deref())
-        }
-        Command::Verify { range } => run_verify(&current, &gitveil_binary, range.as_deref()),
-        Command::Resolve { paths } => run_resolve(&current, &gitveil_binary, &paths),
-        Command::SopsEditor {
-            endpoint,
-            token_file,
-            runtime,
-            target,
-        } => {
-            let token = read_editor_token(&token_file)?;
-            run_internal_editor(&endpoint, &token, &runtime, &target)?;
-            Ok(RunOutcome::Success)
-        }
+        Command::Recipient { command } => run_recipient(&current, command),
+        Command::Open { profile, paths } => run_open(&current, &paths, profile.as_deref()),
+        Command::Seal { profile, paths } => run_seal(&current, &paths, profile.as_deref()),
+        Command::Status { profile, paths } => run_status(&current, &paths, profile.as_deref()),
+        Command::Verify { range } => run_verify(&current, range.as_deref()),
+        Command::Resolve { paths } => run_resolve(&current, &paths),
     }
 }
 
@@ -291,22 +262,19 @@ fn identity_durability_warning(path: &Path, kind: std::io::ErrorKind) -> String 
     )
 }
 
-fn run_identity(
-    current: &Path,
-    gitveil_binary: &Path,
-    command: IdentityCommand,
-) -> Result<RunOutcome> {
+fn run_identity(current: &Path, command: IdentityCommand) -> Result<RunOutcome> {
     match command {
         IdentityCommand::Generate { output } => {
-            let generated = identity::generate(current, gitveil_binary, output.as_deref())?;
+            let generated = identity::generate(current, output.as_deref())?;
             println!("created age identity at {}", generated.path().display());
             println!("recipient: {}", generated.recipient());
+            println!("fingerprint: {}", generated.recipient().fingerprint());
             if let identity::PublishDurability::Unconfirmed(kind) = generated.durability() {
                 eprintln!("{}", identity_durability_warning(generated.path(), kind));
             }
         }
         IdentityCommand::Recipients { identity: path } => {
-            for recipient in identity::recipients(current, gitveil_binary, path.as_deref())? {
+            for recipient in identity::recipients(current, path.as_deref())? {
                 println!("{recipient}");
             }
         }
@@ -314,17 +282,13 @@ fn run_identity(
     Ok(RunOutcome::Success)
 }
 
-fn run_recipient(
-    current: &Path,
-    gitveil_binary: &Path,
-    command: RecipientCommand,
-) -> Result<RunOutcome> {
+fn run_recipient(current: &Path, command: RecipientCommand) -> Result<RunOutcome> {
     let outcome = match command {
         RecipientCommand::Add { policy, recipients } => {
-            recipients::add(current, gitveil_binary, policy.as_deref(), &recipients)?
+            recipients::add(current, policy.as_deref(), &recipients)?
         }
         RecipientCommand::Remove { policy, recipients } => {
-            recipients::remove(current, gitveil_binary, policy.as_deref(), &recipients)?
+            recipients::remove(current, policy.as_deref(), &recipients)?
         }
     };
     let rendered = render_recipient_reports(&outcome.reports);
@@ -530,13 +494,8 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn run_open(
-    current: &Path,
-    gitveil_binary: &Path,
-    paths: &[String],
-    profile: Option<&str>,
-) -> Result<RunOutcome> {
-    let workspace = Workspace::discover(current, gitveil_binary)?;
+fn run_open(current: &Path, paths: &[String], profile: Option<&str>) -> Result<RunOutcome> {
+    let workspace = Workspace::discover(current)?;
     let styled = stdout_styled();
     let mut outcome = RunOutcome::Success;
     for report in open(&workspace, paths, profile)? {
@@ -571,13 +530,8 @@ fn run_open(
     Ok(outcome)
 }
 
-fn run_seal(
-    current: &Path,
-    gitveil_binary: &Path,
-    paths: &[String],
-    profile: Option<&str>,
-) -> Result<RunOutcome> {
-    let workspace = Workspace::discover(current, gitveil_binary)?;
+fn run_seal(current: &Path, paths: &[String], profile: Option<&str>) -> Result<RunOutcome> {
+    let workspace = Workspace::discover(current)?;
     let styled = stdout_styled();
     let mut outcome = RunOutcome::Success;
     for report in seal(&workspace, paths, profile)? {
@@ -601,13 +555,8 @@ fn run_seal(
     Ok(outcome)
 }
 
-fn run_status(
-    current: &Path,
-    gitveil_binary: &Path,
-    paths: &[String],
-    profile: Option<&str>,
-) -> Result<RunOutcome> {
-    let workspace = Workspace::discover(current, gitveil_binary)?;
+fn run_status(current: &Path, paths: &[String], profile: Option<&str>) -> Result<RunOutcome> {
+    let workspace = Workspace::discover(current)?;
     let styled = stdout_styled();
     let mut outcome = RunOutcome::Success;
     for report in status(&workspace, paths, profile)? {
@@ -632,8 +581,8 @@ fn run_status(
     Ok(outcome)
 }
 
-fn run_verify(current: &Path, gitveil_binary: &Path, range: Option<&str>) -> Result<RunOutcome> {
-    let workspace = Workspace::discover(current, gitveil_binary)?;
+fn run_verify(current: &Path, range: Option<&str>) -> Result<RunOutcome> {
+    let workspace = Workspace::discover(current)?;
     let styled = stdout_styled();
     let report = verify(&workspace, range)?;
     for violation in &report.violations {
@@ -649,8 +598,8 @@ fn run_verify(current: &Path, gitveil_binary: &Path, range: Option<&str>) -> Res
     }
 }
 
-fn run_resolve(current: &Path, gitveil_binary: &Path, paths: &[String]) -> Result<RunOutcome> {
-    let workspace = Workspace::discover(current, gitveil_binary)?;
+fn run_resolve(current: &Path, paths: &[String]) -> Result<RunOutcome> {
+    let workspace = Workspace::discover(current)?;
     let styled = stdout_styled();
     let mut outcome = RunOutcome::Success;
     for report in resolve(&workspace, paths)? {

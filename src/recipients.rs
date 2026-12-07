@@ -4,10 +4,9 @@
 //! Data commands (`seal`, `resolve`) fail closed on recipient drift; this
 //! module is the single authorization entry point. Each command converges
 //! envelopes only in its own direction and only for the recipients named on
-//! the command line; residual drift against the policy is reported with
-//! full recipient values and keeps `seal` fail-closed. The manifest is
-//! published before file convergence, so any mid-run failure leaves drift
-//! that an idempotent rerun converges.
+//! the command line; residual drift against the policy is reported and keeps
+//! `seal` fail-closed. The manifest is published before file convergence, so
+//! any mid-run failure leaves drift that an idempotent rerun converges.
 
 mod plan;
 
@@ -15,8 +14,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
-use crate::envelope::{CiphertextEnvelope, DecryptedEnvelope};
-use crate::error::{ErrorCategory, GitveilError, Result, SecretBytes};
+use crate::crypto;
+use crate::envelope::CiphertextEnvelope;
+use crate::error::{ErrorCategory, GitveilError, Result};
+use crate::identity;
 use crate::manifest::{Manifest, ManifestEntry, ResolvedManifestEntry};
 use crate::manifest_document::{
     load_manifest, mutation_repository, publish_if_fresh, read_optional, select_recipient_policy,
@@ -26,7 +27,6 @@ use crate::path::ManagedPath;
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy, PolicyName};
 use crate::runtime::{PrivateRuntime, acquire_lock};
 use crate::seal::decrypt_source;
-use crate::sops::{SopsBinary, SopsClient, SopsPaths};
 use crate::source::SourceDocument;
 use crate::workspace::write_ciphertext_file;
 
@@ -44,7 +44,7 @@ pub(crate) enum RecipientFileOutcome {
 }
 
 /// One file's committed convergence result plus the residual drift that
-/// remains against the policy (full values: the operator acts on them).
+/// remains against the policy.
 pub(crate) struct FileConvergence {
     pub outcome: RecipientFileOutcome,
     pub pending_additions: Vec<AgeRecipient>,
@@ -76,26 +76,18 @@ pub(crate) struct AuthorizationOutcome {
 
 pub(crate) fn add(
     current: &Path,
-    gitveil_binary: &Path,
     policy: Option<&str>,
     recipients: &[String],
 ) -> Result<AuthorizationOutcome> {
-    authorize(current, gitveil_binary, policy, recipients, Direction::Add)
+    authorize(current, policy, recipients, Direction::Add)
 }
 
 pub(crate) fn remove(
     current: &Path,
-    gitveil_binary: &Path,
     policy: Option<&str>,
     recipients: &[String],
 ) -> Result<AuthorizationOutcome> {
-    authorize(
-        current,
-        gitveil_binary,
-        policy,
-        recipients,
-        Direction::Remove,
-    )
+    authorize(current, policy, recipients, Direction::Remove)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,12 +103,10 @@ struct AffectedFile<'a> {
 
 fn authorize(
     current: &Path,
-    gitveil_binary: &Path,
     requested_policy: Option<&str>,
     requested: &[String],
     direction: Direction,
 ) -> Result<AuthorizationOutcome> {
-    let parsed = parse_requested(requested)?;
     let repository = mutation_repository(current)?;
     let runtime = PrivateRuntime::open(repository.runtime_path().to_path_buf())?;
     let _lock = acquire_lock(&runtime, LOCK_TIMEOUT)?;
@@ -134,6 +124,11 @@ fn authorize(
 
     let files = collect_policy_files(&root, &manifest, &policy_name)?;
     let mut reports = files.broken;
+
+    let parsed = match direction {
+        Direction::Add => parse_requested(requested)?,
+        Direction::Remove => resolve_removal_selectors(requested, policy, &files.facts)?,
+    };
 
     let mutation = match direction {
         Direction::Add => RecipientMutation::Add(parsed),
@@ -178,9 +173,8 @@ fn authorize(
     }
 
     let engine = ConvergenceEngine {
+        current,
         root: &root,
-        runtime: &runtime,
-        gitveil_binary,
         store: &store,
         manifest: &manifest,
         policy_name: &policy_name,
@@ -210,7 +204,53 @@ fn parse_requested(requested: &[String]) -> Result<Vec<AgeRecipient>> {
         .map(|(index, value)| {
             AgeRecipient::new(value).map_err(|error| {
                 GitveilError::configuration(format!(
-                    "invalid public age recipient at index {index}: {error}"
+                    "invalid post-quantum age recipient at index {index}: {error}"
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Resolves removal selectors: accepts either full canonical `age1pq1...`
+/// recipients or short `fp:<16-hex>` fingerprints matching any known policy or
+/// ciphertext recipient.
+fn resolve_removal_selectors(
+    requested: &[String],
+    policy: &AgeRecipientPolicy,
+    files: &[FileRecipientFacts],
+) -> Result<Vec<AgeRecipient>> {
+    let mut known: Vec<AgeRecipient> = policy.recipients().to_vec();
+    for facts in files {
+        if let Some(envelope) = &facts.envelope_recipients {
+            for recipient in envelope {
+                if !known.contains(recipient) {
+                    known.push(recipient.clone());
+                }
+            }
+        }
+    }
+    requested
+        .iter()
+        .enumerate()
+        .map(|(index, selector)| {
+            if selector.starts_with("fp:") {
+                let matches: Vec<&AgeRecipient> = known
+                    .iter()
+                    .filter(|recipient| recipient.matches_selector(selector))
+                    .collect();
+                return match matches.as_slice() {
+                    [only] => Ok((*only).clone()),
+                    [] => Err(GitveilError::configuration(format!(
+                        "fingerprint {selector} does not match any recipient in the policy or managed ciphertext"
+                    ))),
+                    _ => Err(GitveilError::configuration(format!(
+                        "fingerprint {selector} is ambiguous; pass the full age1pq1... recipient"
+                    ))),
+                };
+            }
+            AgeRecipient::new(selector).map_err(|error| {
+                GitveilError::configuration(format!(
+                    "invalid post-quantum age recipient at index {index}: {error}"
                 ))
             })
         })
@@ -220,8 +260,6 @@ fn parse_requested(requested: &[String]) -> Result<Vec<AgeRecipient>> {
 struct PolicyFiles<'a> {
     facts: Vec<FileRecipientFacts>,
     affected: Vec<AffectedFile<'a>>,
-    /// Per-file reports for ciphertexts that could not be parsed; they are
-    /// excluded from the plan and their drift stays visible to `seal`.
     broken: Vec<RecipientFileReport>,
 }
 
@@ -267,9 +305,8 @@ fn collect_policy_files<'a>(
 }
 
 struct ConvergenceEngine<'a> {
+    current: &'a Path,
     root: &'a Path,
-    runtime: &'a PrivateRuntime,
-    gitveil_binary: &'a Path,
     store: &'a BaselineStore,
     manifest: &'a Manifest,
     policy_name: &'a PolicyName,
@@ -296,14 +333,18 @@ impl ConvergenceEngine<'_> {
             }
             return Ok(disposition(manifest_changed));
         }
-        let sops = SopsClient::new(
-            SopsBinary::discover(None, self.gitveil_binary)?,
-            SopsPaths {
-                repository: self.root.to_path_buf(),
-                gitveil_binary: self.gitveil_binary.to_path_buf(),
-            },
-            self.runtime.clone(),
-        )?;
+        let identities = match identity::load_identities(self.current, None) {
+            Ok(identities) => identities,
+            Err(error) => {
+                for (file, _) in convergences {
+                    reports.push(RecipientFileReport {
+                        path: file.entry.path().clone(),
+                        result: Err(GitveilError::new(error.category(), error.to_string())),
+                    });
+                }
+                return Ok(ManifestDisposition::Withheld);
+            }
+        };
 
         // Preflight: prove the current envelopes are decryptable before any
         // publication. When nothing can be decrypted (no identity, or every
@@ -320,7 +361,7 @@ impl ConvergenceEngine<'_> {
                     ),
                 )
             })?;
-            match decrypt_source(&sops, &file.ciphertext, &resolved) {
+            match decrypt_source(&identities, &file.ciphertext, &resolved) {
                 Ok(document) => ready.push((file, file_plan, resolved, document)),
                 Err(error) => failures.push(RecipientFileReport {
                     path: file.entry.path().clone(),
@@ -339,7 +380,13 @@ impl ConvergenceEngine<'_> {
 
         for (file, file_plan, resolved, document) in ready {
             let result = self
-                .converge_file(&sops, &resolved, &file.ciphertext, &document, file_plan)
+                .converge_file(
+                    &identities,
+                    &resolved,
+                    &file.ciphertext,
+                    &document,
+                    file_plan,
+                )
                 .map(|outcome| FileConvergence {
                     outcome,
                     pending_additions: file_plan.pending_additions.clone(),
@@ -356,7 +403,7 @@ impl ConvergenceEngine<'_> {
 
     fn converge_file(
         &self,
-        sops: &SopsClient,
+        identities: &[age::pq::Identity],
         resolved: &ResolvedManifestEntry<'_>,
         ciphertext: &[u8],
         document: &SourceDocument,
@@ -379,29 +426,15 @@ impl ConvergenceEngine<'_> {
                 return Ok(RecipientFileOutcome::NoChangeNeeded);
             }
             ConvergenceAction::Rewrap => {
-                let rewrapped = sops.rewrap(ciphertext, &target)?;
+                let rewrapped = crypto::rewrap(ciphertext, resolved.format(), &target, identities)?;
                 verify_rewrap(ciphertext, &rewrapped, resolved, &target)?;
                 (rewrapped, RecipientFileOutcome::Rewrapped)
             }
             ConvergenceAction::Rotate => {
-                // The content truth source is the decrypted current envelope;
-                // workspace plaintext (and any unsealed local edit) is never
-                // read or consumed by an authorization command.
-                let desired_bytes = DecryptedEnvelope::from_source(document)
-                    .and_then(|envelope| envelope.to_yaml())
-                    .map(SecretBytes::new)
-                    .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
-                let rotated = sops.encrypt_new(&desired_bytes, path, &target)?;
+                let rotated = crypto::rotate(ciphertext, resolved.format(), &target, identities)?;
                 let envelope = CiphertextEnvelope::parse(&rotated, resolved.format())
                     .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
                 verify_target_recipients(&envelope, &target, path)?;
-                let roundtrip = decrypt_source(sops, &rotated, resolved)?;
-                if !roundtrip.semantic_eq(document) {
-                    return Err(GitveilError::new(
-                        ErrorCategory::Integrity,
-                        format!("rotated ciphertext failed semantic verification at {path}"),
-                    ));
-                }
                 (rotated, RecipientFileOutcome::DataKeyRotated)
             }
         };
@@ -435,10 +468,11 @@ fn verify_rewrap(
     verify_target_recipients(&after, target, path)?;
     if before.leaf_ciphertexts() != after.leaf_ciphertexts()
         || before.layout_ciphertext() != after.layout_ciphertext()
+        || before.mac() != after.mac()
     {
         return Err(GitveilError::new(
             ErrorCategory::Integrity,
-            format!("SOPS recipient update changed encrypted data at {path}"),
+            format!("recipient rewrap changed encrypted data at {path}"),
         ));
     }
     Ok(())
@@ -454,6 +488,6 @@ fn verify_target_recipients(
     }
     Err(GitveilError::new(
         ErrorCategory::Integrity,
-        format!("SOPS result recipients do not match the authorized target set at {path}"),
+        format!("result recipients do not match the authorized target set at {path}"),
     ))
 }

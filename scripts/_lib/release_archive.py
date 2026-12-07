@@ -3,31 +3,41 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import shutil
 import subprocess
 import tarfile
 import tempfile
 
-from .age_keygen_artifacts import VERSION as AGE_VERSION
-from .age_keygen_artifacts import artifact_for as age_artifact_for
-from .age_keygen_artifacts import fetch_verified as fetch_age_keygen
-from .age_keygen_artifacts import verify_binary as verify_age_keygen
-from .sops_artifacts import VERSION as SOPS_VERSION
-from .sops_artifacts import artifact_for, fetch_verified, verify
-
 RELEASE_FILES = (
     ("share/licenses/gitveil/LICENSE", 0o644),
-    ("share/licenses/gitveil/SOPS-MPL-2.0.txt", 0o644),
-    ("share/licenses/gitveil/SOPS-NOTICE.txt", 0o644),
-    ("share/licenses/gitveil/AGE-BSD-3-Clause.txt", 0o644),
-    ("share/licenses/gitveil/AGE-NOTICE.txt", 0o644),
-    ("libexec/gitveil/sops", 0o755),
-    ("libexec/gitveil/age-keygen", 0o755),
     ("bin/gitveil", 0o755),
 )
+
+
+def normalize_platform(
+    system: str | None = None, machine: str | None = None
+) -> tuple[str, str]:
+    normalized_system = (system or platform.system()).lower()
+    normalized_machine = (machine or platform.machine()).lower()
+    normalized_machine = {
+        "amd64": "x86_64",
+        "x64": "x86_64",
+        "arm64": "aarch64",
+    }.get(normalized_machine, normalized_machine)
+    return normalized_system, normalized_machine
+
+
+def digest(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def package_version(root: Path) -> str:
@@ -56,8 +66,8 @@ def package_version(root: Path) -> str:
 
 
 def archive_root_name(root: Path) -> str:
-    artifact = artifact_for()
-    return f"gitveil-v{package_version(root)}-{artifact.system}-{artifact.machine}"
+    system, machine = normalize_platform()
+    return f"gitveil-v{package_version(root)}-{system}-{machine}"
 
 
 def add_deterministic(tar: tarfile.TarFile, path: Path, arcname: str) -> None:
@@ -111,7 +121,9 @@ def validate_archive(archive: Path, archive_root: str) -> None:
     if set(members) != expected:
         missing = sorted(expected - set(members))
         extra = sorted(set(members) - expected)
-        raise RuntimeError(f"invalid release archive layout; missing={missing}, extra={extra}")
+        raise RuntimeError(
+            f"invalid release archive layout; missing={missing}, extra={extra}"
+        )
 
     files = {f"{archive_root}/{relative}" for relative, _ in RELEASE_FILES}
     for name, member in members.items():
@@ -126,68 +138,16 @@ def validate_archive(archive: Path, archive_root: str) -> None:
             raise RuntimeError(f"release executable is not executable: {executable}")
 
 
-def build_archive(
-    root: Path,
-    output_dir: Path,
-    binary: Path,
-    sops_binary: Path | None,
-    age_keygen_binary: Path | None,
-    age_keygen_archive: Path | None,
-) -> Path:
-    artifact = artifact_for()
+def build_archive(root: Path, output_dir: Path, binary: Path) -> Path:
     if not binary.is_file():
         raise RuntimeError(f"Gitveil release binary is missing: {binary}")
-    if sops_binary is None:
-        sops_binary = fetch_verified(
-            root / "target" / "release-tools" / f"sops-{SOPS_VERSION}" / "sops",
-            artifact,
-        )
-    else:
-        verify(sops_binary, artifact)
-
-    age_artifact = age_artifact_for()
-    age_tools = root / "target" / "release-tools" / f"age-{AGE_VERSION}"
-    if age_keygen_binary is None:
-        if age_keygen_archive is not None:
-            raise RuntimeError(
-                "--age-keygen-bin is required with --age-keygen-archive"
-            )
-        age_keygen_binary = fetch_age_keygen(age_tools / "age-keygen", age_artifact)
-    else:
-        if age_keygen_archive is None:
-            raise RuntimeError(
-                "--age-keygen-archive is required with --age-keygen-bin"
-            )
-        verify_age_keygen(age_keygen_binary, age_keygen_archive, age_artifact)
 
     archive_root = archive_root_name(root)
     with tempfile.TemporaryDirectory(prefix="gitveil-package-") as temporary:
         staging_root = Path(temporary) / archive_root
         destinations = {
             binary: staging_root / "bin" / "gitveil",
-            sops_binary: staging_root / "libexec" / "gitveil" / "sops",
-            age_keygen_binary: staging_root / "libexec" / "gitveil" / "age-keygen",
             root / "LICENSE": staging_root / "share" / "licenses" / "gitveil" / "LICENSE",
-            root / "licenses" / "SOPS-MPL-2.0.txt": staging_root
-            / "share"
-            / "licenses"
-            / "gitveil"
-            / "SOPS-MPL-2.0.txt",
-            root / "licenses" / "SOPS-NOTICE.txt": staging_root
-            / "share"
-            / "licenses"
-            / "gitveil"
-            / "SOPS-NOTICE.txt",
-            root / "licenses" / "AGE-BSD-3-Clause.txt": staging_root
-            / "share"
-            / "licenses"
-            / "gitveil"
-            / "AGE-BSD-3-Clause.txt",
-            root / "licenses" / "AGE-NOTICE.txt": staging_root
-            / "share"
-            / "licenses"
-            / "gitveil"
-            / "AGE-NOTICE.txt",
         }
         for source, destination in destinations.items():
             if not source.is_file():
@@ -195,8 +155,6 @@ def build_archive(
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
         os.chmod(staging_root / "bin" / "gitveil", 0o755)
-        os.chmod(staging_root / "libexec" / "gitveil" / "sops", 0o755)
-        os.chmod(staging_root / "libexec" / "gitveil" / "age-keygen", 0o755)
         archive = output_dir / f"{archive_root}.tar.gz"
         write_archive(staging_root, archive)
     validate_archive(archive, archive_root)

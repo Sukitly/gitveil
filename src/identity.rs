@@ -1,13 +1,23 @@
+//! Native post-quantum age identity generation, loading, and recipient derivation.
+//!
+//! Gitveil v2 generates and loads only hybrid post-quantum `mlkem768x25519`
+//! identities (`AGE-SECRET-KEY-PQ-1...` / `age1pq1...`), completely in-process
+//! without spawning external `age-keygen` binaries.
+
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use age::secrecy::ExposeSecret;
 use rustix::fs::{Mode, OFlags, RenameFlags, open, renameat_with};
+use zeroize::Zeroize;
 
-use crate::age::AgeKeygenBinary;
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::recipient::AgeRecipient;
+
+pub(crate) const IDENTITY_FILE_ENV: &str = "GITVEIL_IDENTITY_FILE";
+const MAX_IDENTITY_FILE_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct GeneratedIdentity {
     path: PathBuf,
@@ -35,12 +45,11 @@ impl GeneratedIdentity {
     }
 }
 
-pub(crate) fn generate(
-    current: &Path,
-    gitveil_binary: &Path,
-    requested: Option<&Path>,
-) -> Result<GeneratedIdentity> {
-    let destination = resolve_generation_destination(current, requested)?;
+/// Generates one hybrid post-quantum (`mlkem768x25519`) age identity file at
+/// the selected destination with mode `0600` and `0700` newly created parent
+/// directories, refusing to replace any existing path.
+pub(crate) fn generate(current: &Path, requested: Option<&Path>) -> Result<GeneratedIdentity> {
+    let destination = resolve_selected_identity_file(current, requested)?;
     match fs::symlink_metadata(&destination) {
         Ok(_) => {
             return Err(GitveilError::configuration(format!(
@@ -48,7 +57,7 @@ pub(crate) fn generate(
                 destination.display()
             )));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(GitveilError::io(
                 "inspect identity destination",
@@ -57,7 +66,6 @@ pub(crate) fn generate(
             ));
         }
     }
-    let age_keygen = AgeKeygenBinary::discover(gitveil_binary)?;
     let parent = destination
         .parent()
         .ok_or_else(|| GitveilError::configuration("identity path has no parent directory"))?;
@@ -80,18 +88,22 @@ pub(crate) fn generate(
             &error,
         )
     })?;
+
+    let identity = age::pq::Identity::generate();
+    let recipient = AgeRecipient::from_pq(&identity.to_public());
+    let secret = identity.to_string();
+    let mut rendered = format!(
+        "# public key: {}\n{}\n",
+        recipient.as_str(),
+        secret.expose_secret()
+    );
+
     let staged_path = staging.path().join("identity");
     let staged_secret = StagedSecret::new(staged_path.clone());
-    age_keygen.generate(&staged_path)?;
-    secure_generated_identity(&staged_path)?;
-    let mut recipients = age_keygen.recipients(&staged_path)?;
-    if recipients.len() != 1 {
-        return Err(GitveilError::new(
-            ErrorCategory::Protocol,
-            "age-keygen generated an unexpected number of recipients",
-        ));
-    }
-    let recipient = recipients.remove(0);
+    let write_result = write_private_staged_file(&staged_path, rendered.as_bytes());
+    rendered.zeroize();
+    write_result?;
+
     let durability = publish_no_replace(&staged_path, &destination)?;
     drop(staged_secret);
     Ok(GeneratedIdentity {
@@ -101,38 +113,136 @@ pub(crate) fn generate(
     })
 }
 
-pub(crate) fn recipients(
+/// Derives the public post-quantum recipients from the selected identity file.
+pub(crate) fn recipients(current: &Path, requested: Option<&Path>) -> Result<Vec<AgeRecipient>> {
+    let identities = load_identities(current, requested)?;
+    Ok(identities
+        .iter()
+        .map(|identity| AgeRecipient::from_pq(&identity.to_public()))
+        .collect())
+}
+
+/// Loads all post-quantum identities from the selected identity file.
+pub(crate) fn load_identities(
     current: &Path,
-    gitveil_binary: &Path,
     requested: Option<&Path>,
-) -> Result<Vec<AgeRecipient>> {
-    let identity = resolve_recipient_input(current, requested)?;
-    AgeKeygenBinary::discover(gitveil_binary)?.recipients(&identity)
+) -> Result<Vec<age::pq::Identity>> {
+    let path = resolve_selected_identity_file(current, requested)?;
+    let file = open(
+        &path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| {
+        GitveilError::new(
+            ErrorCategory::IdentityUnavailable,
+            format!(
+                "post-quantum identity file could not be opened at {}",
+                path.display()
+            ),
+        )
+    })?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| GitveilError::io("inspect identity file", Some(path.clone()), &error))?;
+    if !metadata.is_file() {
+        return Err(GitveilError::new(
+            ErrorCategory::IdentityUnavailable,
+            format!("identity path is not a regular file: {}", path.display()),
+        ));
+    }
+    if metadata.len() > MAX_IDENTITY_FILE_BYTES {
+        return Err(GitveilError::new(
+            ErrorCategory::IdentityUnavailable,
+            "identity file exceeds maximum supported size",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    let mut reader = file;
+    let read_result = reader.read_to_end(&mut bytes);
+    if let Err(error) = read_result {
+        bytes.zeroize();
+        return Err(GitveilError::io("read identity file", Some(path), &error));
+    }
+    let parsed = parse_identity_bytes(&bytes);
+    bytes.zeroize();
+    parsed
 }
 
-fn resolve_generation_destination(current: &Path, requested: Option<&Path>) -> Result<PathBuf> {
-    resolve_selected_identity_file(current, requested)
+/// Parses non-comment `AGE-SECRET-KEY-PQ-1...` lines from an identity file.
+pub(crate) fn parse_identity_bytes(bytes: &[u8]) -> Result<Vec<age::pq::Identity>> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        GitveilError::new(
+            ErrorCategory::IdentityUnavailable,
+            "selected identity file is not valid UTF-8",
+        )
+    })?;
+    let mut identities = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("AGE-SECRET-KEY-1") {
+            return Err(GitveilError::new(
+                ErrorCategory::IdentityUnavailable,
+                "legacy pure-X25519 age identity is unsupported; generate a post-quantum identity with `gitveil identity generate`",
+            ));
+        }
+        let identity: age::pq::Identity = trimmed.parse().map_err(|_| {
+            GitveilError::new(
+                ErrorCategory::IdentityUnavailable,
+                "selected identity file contains an invalid post-quantum age identity",
+            )
+        })?;
+        identities.push(identity);
+    }
+    if identities.is_empty() {
+        return Err(GitveilError::new(
+            ErrorCategory::IdentityUnavailable,
+            "no post-quantum age identities found in the selected identity file",
+        ));
+    }
+    Ok(identities)
 }
 
-fn resolve_recipient_input(current: &Path, requested: Option<&Path>) -> Result<PathBuf> {
-    resolve_selected_identity_file(current, requested)
+fn write_private_staged_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let fd = open(
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|error| {
+        GitveilError::new(
+            ErrorCategory::Io,
+            format!("create staged identity failed: {error}"),
+        )
+    })?;
+    let mut file = File::from(fd);
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            GitveilError::io("write generated identity", Some(path.to_path_buf()), &error)
+        })
 }
 
 fn resolve_selected_identity_file(current: &Path, requested: Option<&Path>) -> Result<PathBuf> {
     let selected = if let Some(path) = requested {
         path.to_path_buf()
-    } else if let Some(path) = nonempty_environment_path("SOPS_AGE_KEY_FILE")? {
+    } else if let Some(path) = nonempty_environment_path(IDENTITY_FILE_ENV)? {
         path
     } else if let Some(config) = nonempty_environment_path("XDG_CONFIG_HOME")? {
-        config.join("sops/age/keys.txt")
+        config.join("gitveil/identity.txt")
     } else {
         let home = nonempty_environment_path("HOME")?.ok_or_else(|| {
             GitveilError::configuration("HOME is unavailable; pass an explicit identity path")
         })?;
         #[cfg(target_os = "macos")]
-        let path = home.join("Library/Application Support/sops/age/keys.txt");
+        let path = home.join("Library/Application Support/gitveil/identity.txt");
         #[cfg(target_os = "linux")]
-        let path = home.join(".config/sops/age/keys.txt");
+        let path = home.join(".config/gitveil/identity.txt");
         path
     };
     if selected.as_os_str().is_empty() {
@@ -225,67 +335,6 @@ fn ensure_parent(parent: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn secure_generated_identity(path: &Path) -> Result<()> {
-    let path_metadata = fs::symlink_metadata(path).map_err(|error| {
-        GitveilError::io(
-            "inspect generated identity path",
-            Some(path.to_path_buf()),
-            &error,
-        )
-    })?;
-    if !path_metadata.is_file()
-        || path_metadata.file_type().is_symlink()
-        || path_metadata.nlink() != 1
-    {
-        return Err(GitveilError::new(
-            ErrorCategory::Protocol,
-            "age-keygen did not create an independent regular identity file",
-        ));
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-        GitveilError::io(
-            "set generated identity permissions",
-            Some(path.to_path_buf()),
-            &error,
-        )
-    })?;
-
-    let file = open(
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(|error| {
-        GitveilError::new(
-            ErrorCategory::Protocol,
-            format!("age-keygen did not create a safe identity file: {error}"),
-        )
-    })?;
-    let metadata = file.metadata().map_err(|error| {
-        GitveilError::io(
-            "inspect generated identity",
-            Some(path.to_path_buf()),
-            &error,
-        )
-    })?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(GitveilError::new(
-            ErrorCategory::Protocol,
-            "age-keygen did not create an independent regular identity file",
-        ));
-    }
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .and_then(|()| file.sync_all())
-        .map_err(|error| {
-            GitveilError::io(
-                "secure generated identity",
-                Some(path.to_path_buf()),
-                &error,
-            )
-        })
 }
 
 fn publish_no_replace(staged: &Path, destination: &Path) -> Result<PublishDurability> {
@@ -400,7 +449,12 @@ mod tests {
     use std::io;
     use std::path::Path;
 
-    use super::{PublishDurability, publish_no_replace_with_sync, resolve_selected_identity_file};
+    use crate::error::ErrorCategory;
+
+    use super::{
+        PublishDurability, parse_identity_bytes, publish_no_replace_with_sync,
+        resolve_selected_identity_file,
+    };
 
     #[test]
     fn explicit_relative_identity_paths_are_resolved_from_the_current_directory() {
@@ -412,6 +466,22 @@ mod tests {
             .expect("identity path"),
             Path::new("/work/credentials/identity.txt")
         );
+    }
+
+    #[test]
+    fn rejects_legacy_x25519_secret_keys_and_empty_files() {
+        let legacy =
+            b"AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n";
+        let Err(err) = parse_identity_bytes(legacy) else {
+            panic!("legacy secret key rejected");
+        };
+        assert_eq!(err.category(), ErrorCategory::IdentityUnavailable);
+
+        let empty = b"# only comments\n\n";
+        let Err(err) = parse_identity_bytes(empty) else {
+            panic!("empty file rejected");
+        };
+        assert_eq!(err.category(), ErrorCategory::IdentityUnavailable);
     }
 
     #[test]

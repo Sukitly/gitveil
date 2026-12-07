@@ -228,8 +228,6 @@ fn manifest_effect(
 
 #[cfg(test)]
 mod tests {
-    use bech32::{Bech32, Hrp};
-
     use crate::path::ManagedPath;
     use crate::recipient::{AgeRecipient, AgeRecipientPolicy, PolicyName};
 
@@ -239,9 +237,16 @@ mod tests {
     };
 
     fn recipient(seed: u8) -> AgeRecipient {
-        let encoded = bech32::encode::<Bech32>(Hrp::parse_unchecked("age"), &[seed; 32])
-            .expect("encode age recipient");
-        AgeRecipient::new(encoded).expect("valid age recipient")
+        let mut bytes = [0_u8; 32];
+        bytes.fill(seed.max(1));
+        let encoded = bech32::encode::<bech32::Bech32>(
+            bech32::Hrp::parse_unchecked("AGE-SECRET-KEY-PQ-"),
+            &bytes,
+        )
+        .expect("encode pq identity")
+        .to_uppercase();
+        let identity: age::pq::Identity = encoded.parse().expect("valid pq identity");
+        AgeRecipient::from_pq(&identity.to_public())
     }
 
     fn policy(recipients: &[&AgeRecipient]) -> AgeRecipientPolicy {

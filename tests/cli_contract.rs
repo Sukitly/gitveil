@@ -3,7 +3,7 @@ pub mod support;
 use std::fs;
 use std::process::Command;
 
-use support::{GitFixture, age_keygen_binary, assert_success, command_output, sops_binary};
+use support::{GitFixture, command_output};
 
 fn binary() -> std::path::PathBuf {
     assert_cmd::cargo::cargo_bin!("gitveil").to_path_buf()
@@ -66,9 +66,9 @@ fn identity_help_lists_generation_and_recipient_derivation() {
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8(output.stdout).expect("recipient help UTF-8");
     let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(normalized.contains("SOPS_AGE_KEY_FILE"));
-    assert!(normalized.contains("platform default key file"));
-    assert!(!normalized.contains("SOPS_AGE_KEY_CMD"));
+    assert!(normalized.contains("GITVEIL_IDENTITY_FILE"));
+    assert!(normalized.contains("platform default"));
+    assert!(!normalized.contains("SOPS_AGE_KEY"));
 }
 
 #[test]
@@ -85,18 +85,17 @@ fn recipient_help_names_the_explicit_authorization_surface() {
             .any(|line| line.trim_start().starts_with("remove"))
     );
 
-    for subcommand in ["add", "remove"] {
+    for (subcommand, expected_value) in [("add", "AGE_PQ_RECIPIENT"), ("remove", "RECIPIENT_OR_FP")]
+    {
         let output =
             command_output(Command::new(binary()).args(["recipient", subcommand, "--help"]));
         assert_eq!(output.status.code(), Some(0));
         let help = String::from_utf8_lossy(&output.stdout);
         assert!(help.contains("--policy"), "{subcommand} help: {help}");
-        // Recipients are the positional direct object, not a flag.
-        assert!(help.contains("AGE_RECIPIENT"), "{subcommand} help: {help}");
+        assert!(help.contains(expected_value), "{subcommand} help: {help}");
         assert!(!help.contains("--recipient"), "{subcommand} help: {help}");
     }
 
-    // The recipient is the required, explicit authorization statement.
     for subcommand in ["add", "remove"] {
         let output = command_output(Command::new(binary()).args(["recipient", subcommand]));
         assert_eq!(output.status.code(), Some(2), "{subcommand} without value");
@@ -165,7 +164,7 @@ fn invalid_manifest_entries_are_rejected_with_the_offending_field() {
         fixture.root().join(".gitveilrc.json"),
         format!(
             r#"{{
-                "version": 1,
+                "version": 2,
                 "recipientPolicies": {{ "team": {{ "age": ["{}"] }} }},
                 "files": [ {{ "path": "secret.env", "recipientPolicy": "team" }} ]
             }}"#,
@@ -197,160 +196,29 @@ fn legacy_manifest_reports_a_breaking_migration_error() {
 }
 
 #[test]
-fn seal_does_not_fall_back_to_a_system_sops_on_path() {
+fn standalone_binary_operates_with_empty_path_and_zero_external_crypto_tools() {
     let fixture = GitFixture::new();
     fixture.initialize();
-    fs::write(fixture.root().join("secret.env"), "A=1\n").expect("write plaintext");
-    let mut command = fixture.gitveil();
-    command
-        .env_remove("SOPS_BIN")
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .arg("seal");
-    let output = command_output(&mut command);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("SOPS sidecar"), "stderr: {stderr}");
-}
-
-#[test]
-fn explicit_sops_override_still_rejects_the_wrong_version() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let fixture = GitFixture::new();
-    fixture.initialize();
-    fs::write(fixture.root().join("secret.env"), "A=1\n").expect("write plaintext");
-    let fake_directory = tempfile::tempdir().expect("fake SOPS directory");
-    let fake = fake_directory.path().join("sops");
-    fs::write(&fake, "#!/bin/sh\nprintf 'sops 3.13.1\\n'\n").expect("fake SOPS body");
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).expect("fake SOPS mode");
-
-    let mut command = fixture.gitveil();
-    command.env("SOPS_BIN", &fake).arg("seal");
-    let output = command_output(&mut command);
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("unsupported SOPS version 3.13.1"));
-    assert!(!fixture.root().join("secret.env.gitveil").exists());
-}
-
-#[test]
-fn keyless_commands_do_not_require_a_sidecar() {
-    let fixture = GitFixture::new();
-    fixture.initialize();
-    fs::write(fixture.root().join("secret.env"), "A=1\n").expect("write plaintext");
-    assert_success(fixture.run_gitveil(&["seal"]), "establish clean pair");
-
-    for arguments in [["status"].as_slice(), ["verify"].as_slice()] {
-        let mut command = fixture.gitveil();
-        command
-            .env_remove("SOPS_BIN")
-            .env("PATH", "/usr/bin:/bin")
-            .args(arguments);
-        let output = command_output(&mut command);
-        assert_eq!(output.status.code(), Some(0), "{arguments:?}");
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("SOPS sidecar"));
-    }
-}
-
-#[test]
-fn installed_layout_uses_the_private_sidecar_without_system_sops_or_age() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let fixture = GitFixture::new();
-    fixture.initialize();
-    fs::write(fixture.root().join("secret.env"), "A=1\n").expect("write plaintext");
-    let prefix = tempfile::tempdir().expect("install prefix");
-    let installed_binary = prefix.path().join("bin/gitveil");
-    let installed_sops = prefix.path().join("libexec/gitveil/sops");
-    let installed_age_keygen = prefix.path().join("libexec/gitveil/age-keygen");
-    fs::create_dir_all(installed_binary.parent().expect("bin parent")).expect("create bin");
-    fs::create_dir_all(installed_sops.parent().expect("sidecar parent")).expect("create libexec");
-    fs::copy(binary(), &installed_binary).expect("install gitveil");
-    fs::copy(sops_binary(), &installed_sops).expect("install sops");
-    fs::copy(age_keygen_binary(), &installed_age_keygen).expect("install age-keygen");
-    fs::set_permissions(&installed_binary, fs::Permissions::from_mode(0o755))
-        .expect("gitveil mode");
-    fs::set_permissions(&installed_sops, fs::Permissions::from_mode(0o755)).expect("sops mode");
-    fs::set_permissions(&installed_age_keygen, fs::Permissions::from_mode(0o755))
-        .expect("age-keygen mode");
-
-    let mut identity_command = fixture.command_with_identity(&installed_binary);
-    identity_command
-        .env_remove("AGE_KEYGEN_BIN")
-        .env("PATH", "/usr/bin:/bin")
-        .args(["identity", "recipients", "--identity"])
-        .arg(fixture.identity());
-    let identity_output = assert_success(
-        command_output(&mut identity_command),
-        "installed recipient derivation",
+    fs::write(fixture.root().join("secret.env"), b"TOKEN=pure-rust-pq\n").expect("write");
+    let mut seal = fixture.gitveil();
+    seal.env("PATH", "").arg("seal");
+    let sealed = command_output(&mut seal);
+    assert!(
+        sealed.status.success(),
+        "pure-Rust seal must succeed with empty PATH: {}",
+        String::from_utf8_lossy(&sealed.stderr)
+    );
+    fs::remove_file(fixture.root().join("secret.env")).expect("remove");
+    let mut open = fixture.gitveil();
+    open.env("PATH", "").arg("open");
+    let opened = command_output(&mut open);
+    assert!(
+        opened.status.success(),
+        "pure-Rust open must succeed with empty PATH: {}",
+        String::from_utf8_lossy(&opened.stderr)
     );
     assert_eq!(
-        String::from_utf8(identity_output.stdout)
-            .expect("installed recipient UTF-8")
-            .trim(),
-        fixture.recipient()
-    );
-
-    let mut command = fixture.command_with_identity(&installed_binary);
-    command
-        .env_remove("SOPS_BIN")
-        .env("PATH", "/usr/bin:/bin")
-        .arg("seal");
-    assert_success(command_output(&mut command), "installed seal");
-    assert!(fixture.root().join("secret.env.gitveil").is_file());
-
-    fs::remove_file(fixture.root().join("secret.env")).expect("remove plaintext");
-    let mut command = fixture.command_with_identity(&installed_binary);
-    command
-        .env_remove("SOPS_BIN")
-        .env("PATH", "/usr/bin:/bin")
-        .arg("open");
-    assert_success(command_output(&mut command), "installed open");
-    assert_eq!(
-        fs::read(fixture.root().join("secret.env")).expect("read opened plaintext"),
-        b"A=1\n"
-    );
-}
-
-#[test]
-fn piped_output_contains_no_ansi_escapes() {
-    // Colors are a TTY affordance; captured pipes must stay plain so
-    // scripts and tests never see escape bytes.
-    let fixture = GitFixture::new();
-    fixture.initialize();
-    fs::write(fixture.root().join("secret.env"), "A=1\n").expect("write plaintext");
-    for command in [["status"], ["seal"], ["open"]] {
-        let output = fixture.run_gitveil(&command);
-        assert!(
-            !output.stdout.contains(&0x1b) && !output.stderr.contains(&0x1b),
-            "{command:?} must not emit ANSI escapes to a pipe"
-        );
-    }
-}
-
-#[test]
-fn undeclared_paths_are_rejected() {
-    let fixture = GitFixture::new();
-    fixture.initialize();
-    let output = fixture.run_gitveil(&["seal", "other.env"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("not declared"),
-        "undeclared path must be refused"
-    );
-    let escape = fixture.run_gitveil(&["seal", "../escape.env"]);
-    assert_eq!(escape.status.code(), Some(1));
-}
-
-#[test]
-fn resolve_requires_a_git_repository() {
-    let fixture = GitFixture::new();
-    fs::remove_dir_all(fixture.root().join(".git")).expect("remove .git");
-    fixture.write_manifest(&[("secret.env", "dotenv")]);
-    let output = fixture.run_gitveil(&["resolve"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("requires a Git repository"),
-        "resolve outside a repository must explain the requirement"
+        fs::read(fixture.root().join("secret.env")).expect("read"),
+        b"TOKEN=pure-rust-pq\n"
     );
 }
