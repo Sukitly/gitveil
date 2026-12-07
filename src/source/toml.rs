@@ -7,20 +7,20 @@ use super::{
 use crate::config::SourceFormat;
 
 pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
-    let value = toml::from_str::<toml::Value>(input).map_err(|error| SourceError::Parse {
-        format: SourceFormat::Toml,
-        reason: error.to_string(),
-    })?;
-    let root = from_value(value);
     let mut syntax = input
         .parse::<DocumentMut>()
         .map_err(|error| SourceError::Parse {
             format: SourceFormat::Toml,
             reason: error.to_string(),
         })?;
+    let root = extract_table(syntax.as_table(), &NodePath::root())?;
     let mut placeholders = Vec::new();
     scrub_table(syntax.as_table_mut(), &NodePath::root(), &mut placeholders);
-    let mut layout = Layout::new(LineEnding::detect(input), input.ends_with('\n'));
+    let mut layout = Layout::new_for_format(
+        SourceFormat::Toml,
+        LineEnding::detect(input),
+        input.ends_with('\n'),
+    );
     layout.set_template(Template::new(syntax.to_string(), placeholders));
     Ok(SourceDocument::new(SourceFormat::Toml, root, layout))
 }
@@ -33,7 +33,7 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
         .body()
         .parse::<DocumentMut>()
         .map_err(|error| generate_error(error.to_string()))?;
-    restore_table(syntax.as_table_mut(), document.root(), &NodePath::root())?;
+    reconcile_table(syntax.as_table_mut(), document.root(), &NodePath::root())?;
     let mut output = syntax.to_string();
     if !document.layout().trailing_newline() {
         while output.ends_with('\n') {
@@ -41,6 +41,70 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
         }
     }
     Ok(document.layout().line_ending().apply(&output).into_bytes())
+}
+
+fn extract_table(table: &Table, path: &NodePath) -> Result<Node, SourceError> {
+    let mut entries = IndexMap::with_capacity(table.len());
+    for (key, item) in table {
+        let child_path = path.child_key(key);
+        entries.insert(key.to_owned(), extract_item(item, &child_path)?);
+    }
+    Ok(Node::Mapping(entries))
+}
+
+fn extract_item(item: &Item, path: &NodePath) -> Result<Node, SourceError> {
+    match item {
+        Item::None => Err(SourceError::Parse {
+            format: SourceFormat::Toml,
+            reason: format!("empty TOML item at {path}"),
+        }),
+        Item::Value(value) => extract_value(value, path),
+        Item::Table(table) => extract_table(table, path),
+        Item::ArrayOfTables(tables) => {
+            let mut out = Vec::with_capacity(tables.len());
+            for (index, table) in tables.iter().enumerate() {
+                out.push(extract_table(table, &path.child_index(index))?);
+            }
+            Ok(Node::Sequence(out))
+        }
+    }
+}
+
+fn extract_value(value: &Value, path: &NodePath) -> Result<Node, SourceError> {
+    match value {
+        Value::String(formatted) => Ok(Node::Scalar(Scalar::String(formatted.value().clone()))),
+        Value::Integer(formatted) => {
+            Ok(Node::Scalar(Scalar::Integer(formatted.value().to_string())))
+        }
+        Value::Float(formatted) => {
+            let raw = *formatted.value();
+            if !raw.is_finite() {
+                return Err(SourceError::Parse {
+                    format: SourceFormat::Toml,
+                    reason: "non-finite floats are not supported".to_owned(),
+                });
+            }
+            Ok(Node::Scalar(Scalar::Float(raw.to_string())))
+        }
+        Value::Boolean(formatted) => Ok(Node::Scalar(Scalar::Bool(*formatted.value()))),
+        Value::Datetime(formatted) => Ok(Node::Scalar(Scalar::DateTime(
+            formatted.value().to_string(),
+        ))),
+        Value::Array(array) => {
+            let mut out = Vec::with_capacity(array.len());
+            for (index, item) in array.iter().enumerate() {
+                out.push(extract_value(item, &path.child_index(index))?);
+            }
+            Ok(Node::Sequence(out))
+        }
+        Value::InlineTable(table) => {
+            let mut entries = IndexMap::with_capacity(table.len());
+            for (key, item) in table {
+                entries.insert(key.to_owned(), extract_value(item, &path.child_key(key))?);
+            }
+            Ok(Node::Mapping(entries))
+        }
+    }
 }
 
 fn scrub_table(table: &mut Table, path: &NodePath, placeholders: &mut Vec<Placeholder>) {
@@ -102,70 +166,131 @@ fn scrub_value(value: &mut Value, path: &NodePath, placeholders: &mut Vec<Placeh
     }
 }
 
-fn restore_table(table: &mut Table, node: &Node, path: &NodePath) -> Result<(), SourceError> {
+/// Reconciles a scrubbed `toml_edit::Table` CST against the target semantic
+/// `Node::Mapping`: existing keys are updated in place (preserving comments,
+/// decor, and quote style), deleted keys are removed, and newly added keys are
+/// inserted cleanly.
+fn reconcile_table(table: &mut Table, node: &Node, path: &NodePath) -> Result<(), SourceError> {
     let Node::Mapping(values) = node else {
         return Err(SourceError::LayoutMismatch(path.clone()));
     };
-    if table.len() != values.len() {
-        return Err(SourceError::LayoutMismatch(path.clone()));
+
+    // Remove keys that no longer exist in the target mapping.
+    let to_remove: Vec<String> = table
+        .iter()
+        .map(|(key, _)| key.to_owned())
+        .filter(|key| !values.contains_key(key))
+        .collect();
+    for key in to_remove {
+        table.remove(&key);
     }
+
+    // Update existing keys in place to preserve CST comments and decor.
     for (key, item) in table.iter_mut() {
         let child_path = path.child_key(key.get());
-        let child = values
-            .get(key.get())
-            .ok_or_else(|| SourceError::LayoutMismatch(child_path.clone()))?;
-        restore_item(item, child, &child_path)?;
+        if let Some(child) = values.get(key.get()) {
+            reconcile_item(item, child, &child_path)?;
+        }
     }
+
+    // Insert newly added keys in semantic order.
+    for (key, child) in values {
+        if !table.contains_key(key) {
+            let child_path = path.child_key(key);
+            let item = node_to_edit_item(child, &child_path)?;
+            table.insert(key, item);
+        }
+    }
+
     Ok(())
 }
 
-fn restore_item(item: &mut Item, node: &Node, path: &NodePath) -> Result<(), SourceError> {
+fn reconcile_item(item: &mut Item, node: &Node, path: &NodePath) -> Result<(), SourceError> {
     match item {
-        Item::None => Err(SourceError::LayoutMismatch(path.clone())),
-        Item::Value(value) => restore_value(value, node, path),
-        Item::Table(table) => restore_table(table, node, path),
+        Item::None => {
+            *item = node_to_edit_item(node, path)?;
+            Ok(())
+        }
+        Item::Value(value) => match node {
+            Node::Mapping(_) if !matches!(value, Value::InlineTable(_)) => {
+                *item = node_to_edit_item(node, path)?;
+                Ok(())
+            }
+            _ => reconcile_value(value, node, path),
+        },
+        Item::Table(table) => {
+            if matches!(node, Node::Mapping(_)) {
+                reconcile_table(table, node, path)
+            } else {
+                *item = node_to_edit_item(node, path)?;
+                Ok(())
+            }
+        }
         Item::ArrayOfTables(tables) => {
             let Node::Sequence(values) = node else {
-                return Err(SourceError::LayoutMismatch(path.clone()));
+                *item = node_to_edit_item(node, path)?;
+                return Ok(());
             };
-            if tables.len() != values.len() {
-                return Err(SourceError::LayoutMismatch(path.clone()));
+            if tables.len() == values.len() {
+                for (index, (table, value)) in tables.iter_mut().zip(values).enumerate() {
+                    reconcile_table(table, value, &path.child_index(index))?;
+                }
+                Ok(())
+            } else {
+                *item = node_to_edit_item(node, path)?;
+                Ok(())
             }
-            for (index, (table, value)) in tables.iter_mut().zip(values).enumerate() {
-                restore_table(table, value, &path.child_index(index))?;
-            }
-            Ok(())
         }
     }
 }
 
-fn restore_value(value: &mut Value, node: &Node, path: &NodePath) -> Result<(), SourceError> {
+fn reconcile_value(value: &mut Value, node: &Node, path: &NodePath) -> Result<(), SourceError> {
     match value {
         Value::Array(array) => {
             let Node::Sequence(values) = node else {
-                return Err(SourceError::LayoutMismatch(path.clone()));
+                let decor = value.decor().clone();
+                *value = node_to_edit_value(node, path)?;
+                *value.decor_mut() = decor;
+                return Ok(());
             };
-            if array.len() != values.len() {
-                return Err(SourceError::LayoutMismatch(path.clone()));
+            if array.len() == values.len() {
+                for (index, (item, node)) in array.iter_mut().zip(values).enumerate() {
+                    reconcile_value(item, node, &path.child_index(index))?;
+                }
+                Ok(())
+            } else {
+                let decor = value.decor().clone();
+                *value = node_to_edit_value(node, path)?;
+                *value.decor_mut() = decor;
+                Ok(())
             }
-            for (index, (value, node)) in array.iter_mut().zip(values).enumerate() {
-                restore_value(value, node, &path.child_index(index))?;
-            }
-            Ok(())
         }
         Value::InlineTable(table) => {
             let Node::Mapping(values) = node else {
-                return Err(SourceError::LayoutMismatch(path.clone()));
+                let decor = value.decor().clone();
+                *value = node_to_edit_value(node, path)?;
+                *value.decor_mut() = decor;
+                return Ok(());
             };
-            if table.len() != values.len() {
-                return Err(SourceError::LayoutMismatch(path.clone()));
+            let to_remove: Vec<String> = table
+                .iter()
+                .map(|(key, _)| key.to_owned())
+                .filter(|key| !values.contains_key(key))
+                .collect();
+            for key in to_remove {
+                table.remove(&key);
             }
-            for (key, value) in table.iter_mut() {
+            for (key, item) in table.iter_mut() {
                 let child_path = path.child_key(key.get());
-                let child = values
-                    .get(key.get())
-                    .ok_or_else(|| SourceError::LayoutMismatch(child_path.clone()))?;
-                restore_value(value, child, &child_path)?;
+                if let Some(child) = values.get(key.get()) {
+                    reconcile_value(item, child, &child_path)?;
+                }
+            }
+            for (key, child) in values {
+                if !table.contains_key(key) {
+                    let child_path = path.child_key(key);
+                    table.insert(key, node_to_edit_value(child, &child_path)?);
+                }
             }
             Ok(())
         }
@@ -184,7 +309,26 @@ fn restore_value(value: &mut Value, node: &Node, path: &NodePath) -> Result<(), 
             *value.decor_mut() = decor;
             Ok(())
         }
-        _ => Err(SourceError::LayoutMismatch(path.clone())),
+        _ => {
+            let decor = value.decor().clone();
+            *value = node_to_edit_value(node, path)?;
+            *value.decor_mut() = decor;
+            Ok(())
+        }
+    }
+}
+
+fn node_to_edit_item(node: &Node, path: &NodePath) -> Result<Item, SourceError> {
+    match node {
+        Node::Mapping(entries) => {
+            let mut table = Table::new();
+            for (key, value) in entries {
+                let child_path = path.child_key(key);
+                table.insert(key, node_to_edit_item(value, &child_path)?);
+            }
+            Ok(Item::Table(table))
+        }
+        _ => Ok(Item::Value(node_to_edit_value(node, path)?)),
     }
 }
 
@@ -262,23 +406,6 @@ fn node_to_edit_value(node: &Node, path: &NodePath) -> Result<Value, SourceError
         Node::Scalar(Scalar::Null) | Node::Tagged { .. } => {
             Err(SourceError::LayoutMismatch(path.clone()))
         }
-    }
-}
-
-fn from_value(value: toml::Value) -> Node {
-    match value {
-        toml::Value::String(value) => Node::Scalar(Scalar::String(value)),
-        toml::Value::Integer(value) => Node::Scalar(Scalar::Integer(value.to_string())),
-        toml::Value::Float(value) => Node::Scalar(Scalar::Float(value.to_string())),
-        toml::Value::Boolean(value) => Node::Scalar(Scalar::Bool(value)),
-        toml::Value::Datetime(value) => Node::Scalar(Scalar::DateTime(value.to_string())),
-        toml::Value::Array(values) => Node::Sequence(values.into_iter().map(from_value).collect()),
-        toml::Value::Table(values) => Node::Mapping(
-            values
-                .into_iter()
-                .map(|(key, value)| (key, from_value(value)))
-                .collect::<IndexMap<_, _>>(),
-        ),
     }
 }
 

@@ -6,8 +6,8 @@ mod toml;
 mod yaml;
 
 pub use document::{
-    DotenvLayout, Layout, LineEnding, Node, NodePath, PathSegment, Placeholder, QuoteStyle, Scalar,
-    SourceDocument, SourceError, Template,
+    DotenvLayout, FormatLayout, JsonIndent, Layout, LineEnding, Node, NodePath, PathSegment,
+    Placeholder, QuoteStyle, Scalar, SourceDocument, SourceError, Template,
 };
 
 use crate::config::SourceFormat;

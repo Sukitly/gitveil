@@ -358,15 +358,70 @@ pub enum QuoteStyle {
     Double,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "style", content = "size", rename_all = "snake_case")]
+pub enum JsonIndent {
+    Compact,
+    Spaces(u8),
+    Tab,
+}
+
+impl Default for JsonIndent {
+    fn default() -> Self {
+        Self::Spaces(2)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FormatLayout {
+    Dotenv {
+        entries: Vec<DotenvLayout>,
+        trailing_comments: Vec<String>,
+    },
+    Json {
+        indent: JsonIndent,
+    },
+    Yaml {
+        template: Option<Template>,
+    },
+    Toml {
+        template: Option<Template>,
+    },
+}
+
+impl fmt::Debug for FormatLayout {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dotenv {
+                entries,
+                trailing_comments,
+            } => formatter
+                .debug_struct("Dotenv")
+                .field("entries", entries)
+                .field("trailing_comment_count", &trailing_comments.len())
+                .finish(),
+            Self::Json { indent } => formatter
+                .debug_struct("Json")
+                .field("indent", indent)
+                .finish(),
+            Self::Yaml { template } => formatter
+                .debug_struct("Yaml")
+                .field("template", template)
+                .finish(),
+            Self::Toml { template } => formatter
+                .debug_struct("Toml")
+                .field("template", template)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
     line_ending: LineEnding,
     trailing_newline: bool,
-    #[serde(default)]
-    preamble_comments: Vec<String>,
-    #[serde(default)]
-    dotenv: Vec<DotenvLayout>,
-    template: Option<Template>,
+    format: FormatLayout,
 }
 
 impl fmt::Debug for Layout {
@@ -375,40 +430,65 @@ impl fmt::Debug for Layout {
             .debug_struct("Layout")
             .field("line_ending", &self.line_ending)
             .field("trailing_newline", &self.trailing_newline)
-            .field("preamble_comment_count", &self.preamble_comments.len())
-            .field("dotenv", &self.dotenv)
-            .field("template", &self.template)
+            .field("format", &self.format)
             .finish()
     }
 }
 
 impl Drop for Layout {
     fn drop(&mut self) {
-        for comment in &mut self.preamble_comments {
-            comment.zeroize();
-        }
-        for entry in &mut self.dotenv {
-            for line in &mut entry.leading {
-                line.zeroize();
+        match &mut self.format {
+            FormatLayout::Dotenv {
+                entries,
+                trailing_comments,
+            } => {
+                for comment in trailing_comments {
+                    comment.zeroize();
+                }
+                for entry in entries {
+                    for line in &mut entry.leading {
+                        line.zeroize();
+                    }
+                    if let Some(comment) = &mut entry.inline_comment {
+                        comment.zeroize();
+                    }
+                }
             }
-            if let Some(comment) = &mut entry.inline_comment {
-                comment.zeroize();
+            FormatLayout::Json { .. } => {}
+            FormatLayout::Yaml { template } | FormatLayout::Toml { template } => {
+                if let Some(template) = template {
+                    template.body.zeroize();
+                }
             }
-        }
-        if let Some(template) = &mut self.template {
-            template.body.zeroize();
         }
     }
 }
 
 impl Layout {
     pub fn new(line_ending: LineEnding, trailing_newline: bool) -> Self {
+        Self::new_for_format(SourceFormat::Json, line_ending, trailing_newline)
+    }
+
+    pub fn new_for_format(
+        format: SourceFormat,
+        line_ending: LineEnding,
+        trailing_newline: bool,
+    ) -> Self {
+        let format = match format {
+            SourceFormat::Dotenv => FormatLayout::Dotenv {
+                entries: Vec::new(),
+                trailing_comments: Vec::new(),
+            },
+            SourceFormat::Json => FormatLayout::Json {
+                indent: JsonIndent::default(),
+            },
+            SourceFormat::Yaml => FormatLayout::Yaml { template: None },
+            SourceFormat::Toml => FormatLayout::Toml { template: None },
+        };
         Self {
             line_ending,
             trailing_newline,
-            preamble_comments: Vec::new(),
-            dotenv: Vec::new(),
-            template: None,
+            format,
         }
     }
 
@@ -420,28 +500,76 @@ impl Layout {
         self.trailing_newline
     }
 
-    pub(crate) fn set_preamble_comments(&mut self, comments: Vec<String>) {
-        self.preamble_comments = comments;
+    pub(crate) fn format_layout(&self) -> &FormatLayout {
+        &self.format
     }
 
-    pub(crate) fn preamble_comments(&self) -> &[String] {
-        &self.preamble_comments
+    pub(crate) fn set_trailing_comments(&mut self, comments: Vec<String>) {
+        if let FormatLayout::Dotenv {
+            trailing_comments, ..
+        } = &mut self.format
+        {
+            *trailing_comments = comments;
+        }
     }
 
-    pub(crate) fn set_dotenv(&mut self, entries: Vec<DotenvLayout>) {
-        self.dotenv = entries;
+    pub(crate) fn trailing_comments(&self) -> &[String] {
+        match &self.format {
+            FormatLayout::Dotenv {
+                trailing_comments, ..
+            } => trailing_comments,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn set_dotenv(&mut self, new_entries: Vec<DotenvLayout>) {
+        match &mut self.format {
+            FormatLayout::Dotenv { entries, .. } => *entries = new_entries,
+            other => {
+                if !new_entries.is_empty() {
+                    *other = FormatLayout::Dotenv {
+                        entries: new_entries,
+                        trailing_comments: Vec::new(),
+                    };
+                }
+            }
+        }
     }
 
     pub fn dotenv(&self) -> &[DotenvLayout] {
-        &self.dotenv
+        match &self.format {
+            FormatLayout::Dotenv { entries, .. } => entries,
+            _ => &[],
+        }
     }
 
-    pub(crate) fn set_template(&mut self, template: Template) {
-        self.template = Some(template);
+    pub(crate) fn set_json_indent(&mut self, new_indent: JsonIndent) {
+        if let FormatLayout::Json { indent } = &mut self.format {
+            *indent = new_indent;
+        }
+    }
+
+    pub(crate) fn json_indent(&self) -> JsonIndent {
+        match self.format {
+            FormatLayout::Json { indent } => indent,
+            _ => JsonIndent::default(),
+        }
+    }
+
+    pub(crate) fn set_template(&mut self, new_template: Template) {
+        match &mut self.format {
+            FormatLayout::Yaml { template } | FormatLayout::Toml { template } => {
+                *template = Some(new_template);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn template(&self) -> Option<&Template> {
-        self.template.as_ref()
+        match &self.format {
+            FormatLayout::Yaml { template } | FormatLayout::Toml { template } => template.as_ref(),
+            _ => None,
+        }
     }
 
     pub fn merge_three_way(base: &Self, ours: &Self, theirs: &Self) -> Option<Self> {
@@ -454,25 +582,57 @@ impl Layout {
         if theirs == base {
             return Some(ours.clone());
         }
+        let line_ending = merge_field(&base.line_ending, &ours.line_ending, &theirs.line_ending)?;
+        let trailing_newline = merge_field(
+            &base.trailing_newline,
+            &ours.trailing_newline,
+            &theirs.trailing_newline,
+        )?;
+        let format = match (&base.format, &ours.format, &theirs.format) {
+            (
+                FormatLayout::Dotenv {
+                    entries: base_entries,
+                    trailing_comments: base_trailing,
+                },
+                FormatLayout::Dotenv {
+                    entries: our_entries,
+                    trailing_comments: our_trailing,
+                },
+                FormatLayout::Dotenv {
+                    entries: their_entries,
+                    trailing_comments: their_trailing,
+                },
+            ) => FormatLayout::Dotenv {
+                entries: merge_dotenv(base_entries, our_entries, their_entries)?,
+                trailing_comments: merge_field(base_trailing, our_trailing, their_trailing)?,
+            },
+            (
+                FormatLayout::Json { indent: base_i },
+                FormatLayout::Json { indent: our_i },
+                FormatLayout::Json { indent: their_i },
+            ) => FormatLayout::Json {
+                indent: merge_field(base_i, our_i, their_i)?,
+            },
+            (
+                FormatLayout::Yaml { template: base_t },
+                FormatLayout::Yaml { template: our_t },
+                FormatLayout::Yaml { template: their_t },
+            ) => FormatLayout::Yaml {
+                template: merge_template(base_t.as_ref(), our_t.as_ref(), their_t.as_ref()).ok()?,
+            },
+            (
+                FormatLayout::Toml { template: base_t },
+                FormatLayout::Toml { template: our_t },
+                FormatLayout::Toml { template: their_t },
+            ) => FormatLayout::Toml {
+                template: merge_template(base_t.as_ref(), our_t.as_ref(), their_t.as_ref()).ok()?,
+            },
+            _ => return None,
+        };
         Some(Self {
-            line_ending: merge_field(&base.line_ending, &ours.line_ending, &theirs.line_ending)?,
-            trailing_newline: merge_field(
-                &base.trailing_newline,
-                &ours.trailing_newline,
-                &theirs.trailing_newline,
-            )?,
-            preamble_comments: merge_field(
-                &base.preamble_comments,
-                &ours.preamble_comments,
-                &theirs.preamble_comments,
-            )?,
-            dotenv: merge_dotenv(&base.dotenv, &ours.dotenv, &theirs.dotenv)?,
-            template: merge_template(
-                base.template.as_ref(),
-                ours.template.as_ref(),
-                theirs.template.as_ref(),
-            )
-            .ok()?,
+            line_ending,
+            trailing_newline,
+            format,
         })
     }
 }
@@ -513,11 +673,15 @@ fn merge_template(
     let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
         return Err(());
     };
-    if base.placeholders != ours.placeholders || base.placeholders != theirs.placeholders {
-        return Err(());
+    if base.placeholders == ours.placeholders && base.placeholders == theirs.placeholders {
+        let body = merge_text_lines(&base.body, &ours.body, &theirs.body).ok_or(())?;
+        return Ok(Some(Template::new(body, base.placeholders.clone())));
     }
-    let body = merge_text_lines(&base.body, &ours.body, &theirs.body).ok_or(())?;
-    Ok(Some(Template::new(body, base.placeholders.clone())))
+    // Structural key additions/deletions changed placeholder slots on at least
+    // one side. Keep our CST template so the format generator can reconcile
+    // added/removed keys against the merged semantic tree while preserving
+    // existing comments and formatting.
+    Ok(Some(ours.clone()))
 }
 
 fn merge_text_lines(base: &str, ours: &str, theirs: &str) -> Option<String> {
@@ -669,8 +833,39 @@ impl SourceDocument {
         self.format == other.format && self.root == other.root && self.layout == other.layout
     }
 
+    /// Compares format and semantic data (all mapping keys and values,
+    /// allowing CST-reconciled key insertion order in TOML/YAML).
+    pub fn data_eq(&self, other: &Self) -> bool {
+        self.format == other.format && nodes_data_eq(&self.root, &other.root)
+    }
+
     pub fn generate(&self) -> Result<Vec<u8>, SourceError> {
         super::generate(self)
+    }
+}
+
+fn nodes_data_eq(left: &Node, right: &Node) -> bool {
+    match (left, right) {
+        (Node::Mapping(left_map), Node::Mapping(right_map)) => {
+            left_map.len() == right_map.len()
+                && left_map.iter().all(|(key, left_value)| {
+                    right_map
+                        .get(key)
+                        .is_some_and(|right_value| nodes_data_eq(left_value, right_value))
+                })
+        }
+        (Node::Sequence(left_seq), Node::Sequence(right_seq)) => {
+            left_seq.len() == right_seq.len()
+                && left_seq
+                    .iter()
+                    .zip(right_seq)
+                    .all(|(l, r)| nodes_data_eq(l, r))
+        }
+        (Node::Scalar(l), Node::Scalar(r)) => l == r,
+        (Node::Tagged { tag: lt, value: lv }, Node::Tagged { tag: rt, value: rv }) => {
+            lt == rt && nodes_data_eq(lv, rv)
+        }
+        _ => false,
     }
 }
 

@@ -311,6 +311,92 @@ fn yaml_empty_document_round_trips_as_null_root() {
 }
 
 #[test]
+fn dotenv_single_quotes_keep_backslashes_literal_and_support_tab_inline_comments() {
+    let input = b"WIN='C:\\temp\\secret' # path\nTAB=value\t# tab comment\n";
+    let parsed = parse(SourceFormat::Dotenv, input).expect("parse dotenv");
+    assert_eq!(
+        parsed.root().get("WIN"),
+        Some(&Node::Scalar(Scalar::String("C:\\temp\\secret".to_owned())))
+    );
+    assert_eq!(
+        parsed.root().get("TAB"),
+        Some(&Node::Scalar(Scalar::String("value".to_owned())))
+    );
+    let rendered = String::from_utf8(parsed.generate().expect("generate")).expect("UTF-8");
+    assert!(rendered.contains("WIN='C:\\temp\\secret' # path"));
+    assert!(rendered.contains("# tab comment"));
+}
+
+#[test]
+fn json_preserves_compact_four_space_and_tab_indentation() {
+    for sample in [
+        "{\"a\":1,\"b\":{\"c\":2}}",
+        "{\n    \"a\": 1,\n    \"b\": {\n        \"c\": 2\n    }\n}\n",
+        "{\n\t\"a\": 1,\n\t\"b\": {\n\t\t\"c\": 2\n\t}\n}\n",
+    ] {
+        let doc = parse(SourceFormat::Json, sample.as_bytes()).expect("parse json");
+        let rendered = String::from_utf8(doc.generate().expect("generate")).expect("utf8");
+        assert_eq!(rendered, sample);
+    }
+}
+
+#[test]
+fn toml_and_yaml_merge_concurrent_key_additions_while_preserving_comments() {
+    // TOML concurrent key additions
+    let base = parse(SourceFormat::Toml, b"# keep comment\na = \"base\"\n").expect("toml base");
+    let ours = parse(
+        SourceFormat::Toml,
+        b"# keep comment\na = \"base\"\nb = \"ours\"\n",
+    )
+    .expect("toml ours");
+    let theirs = parse(
+        SourceFormat::Toml,
+        b"# keep comment\na = \"base\"\nc = \"theirs\"\n",
+    )
+    .expect("toml theirs");
+    let gitveil::semantic::MergeResult::Merged(root) =
+        gitveil::semantic::merge(base.root(), ours.root(), theirs.root())
+    else {
+        panic!("TOML concurrent key additions must merge");
+    };
+    let layout = Layout::merge_three_way(base.layout(), ours.layout(), theirs.layout())
+        .expect("TOML layouts merge");
+    let merged = SourceDocument::new(SourceFormat::Toml, root, layout);
+    let rendered = String::from_utf8(merged.generate().expect("generate toml")).expect("utf8");
+    assert!(rendered.contains("# keep comment"), "rendered:\n{rendered}");
+    assert!(rendered.contains("b = \"ours\""), "rendered:\n{rendered}");
+    assert!(rendered.contains("c = \"theirs\""), "rendered:\n{rendered}");
+
+    // YAML concurrent key additions
+    let base = parse(SourceFormat::Yaml, b"# keep yaml comment\na: base\n").expect("yaml base");
+    let ours = parse(
+        SourceFormat::Yaml,
+        b"# keep yaml comment\na: base\nb: ours\n",
+    )
+    .expect("yaml ours");
+    let theirs = parse(
+        SourceFormat::Yaml,
+        b"# keep yaml comment\na: base\nc: theirs\n",
+    )
+    .expect("yaml theirs");
+    let gitveil::semantic::MergeResult::Merged(root) =
+        gitveil::semantic::merge(base.root(), ours.root(), theirs.root())
+    else {
+        panic!("YAML concurrent key additions must merge");
+    };
+    let layout = Layout::merge_three_way(base.layout(), ours.layout(), theirs.layout())
+        .expect("YAML layouts merge");
+    let merged = SourceDocument::new(SourceFormat::Yaml, root, layout);
+    let rendered = String::from_utf8(merged.generate().expect("generate yaml")).expect("utf8");
+    assert!(
+        rendered.contains("# keep yaml comment"),
+        "rendered:\n{rendered}"
+    );
+    assert!(rendered.contains("b: ours"), "rendered:\n{rendered}");
+    assert!(rendered.contains("c: theirs"), "rendered:\n{rendered}");
+}
+
+#[test]
 fn dotenv_unquoted_values_with_inner_quotes_render_verbatim() {
     // An unquoted value may contain quote characters, commas, and equals
     // signs; rendering must be a byte fixed point so a materialized file
