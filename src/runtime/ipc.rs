@@ -80,10 +80,14 @@ pub fn receive_editor_payload(endpoint: &EditorEndpoint, payload: &SecretBytes) 
         .map_err(|error| GitveilError::io("bound editor IPC", None, &error))?;
     let mut reader = BufReader::new(stream);
     let mut token = String::new();
-    reader
+    let read_bytes = reader
+        .by_ref()
+        .take(MAX_EDITOR_TOKEN + 1)
         .read_line(&mut token)
         .map_err(|error| GitveilError::io("authenticate editor IPC", None, &error))?;
-    if token.trim_end() != endpoint.token {
+    if read_bytes as u64 > MAX_EDITOR_TOKEN
+        || !constant_time_eq(token.trim_end().as_bytes(), endpoint.token.as_bytes())
+    {
         // The endpoint may be reachable beyond the runtime directory (Linux
         // uses an abstract-namespace socket). Fail closed on the first bad
         // token instead of leaving the payload available for further
@@ -206,6 +210,20 @@ pub fn run_internal_editor(
             &error,
         )
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| {
+                GitveilError::io(
+                    "secure editor replacement",
+                    Some(target.to_path_buf()),
+                    &error,
+                )
+            })?;
+    }
     temporary
         .write_all(payload.as_slice())
         .and_then(|()| temporary.as_file_mut().sync_all())
@@ -284,6 +302,17 @@ fn endpoint_name(
             })?;
         Ok((name, format!("fs:{printable}"), Some(path)))
     }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 fn parse_endpoint(endpoint: &str) -> Result<Name<'static>> {

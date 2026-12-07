@@ -36,7 +36,10 @@ fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError> {
 
 fn has_conflict_markers(input: &str) -> bool {
     input.lines().any(|line| {
-        let line = line.trim_start_matches([' ', '\t', '#', '/', ';']);
-        line.starts_with("<<<<<<< ") || line == "=======" || line.starts_with(">>>>>>> ")
+        let trimmed = line.trim_end_matches('\r');
+        trimmed.starts_with("<<<<<<< ")
+            || trimmed == "<<<<<<<"
+            || trimmed.starts_with(">>>>>>> ")
+            || trimmed == ">>>>>>>"
     })
 }

@@ -7,9 +7,7 @@
 //! publication that never overwrites a concurrently changed document.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::confine;
 use crate::error::{ErrorCategory, GitveilError, Result};
@@ -197,33 +195,11 @@ pub(crate) fn mutation_repository(current: &Path) -> Result<Repository> {
 }
 
 pub(crate) fn read_optional(root: &Path, path: &ManagedPath) -> Result<Option<Vec<u8>>> {
-    let Some(mut file) = confine::open_existing(root, path)? else {
-        return Ok(None);
-    };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|error| {
-        GitveilError::io(
-            "read repository configuration",
-            Some(path.join_to(root)),
-            &error,
-        )
-    })?;
-    Ok(Some(bytes))
+    confine::read_existing(root, path, "read repository configuration")
 }
 
 pub(crate) fn file_mode(root: &Path, path: &ManagedPath) -> Result<Option<u32>> {
-    let Some(file) = confine::open_existing(root, path)? else {
-        return Ok(None);
-    };
-    file.metadata()
-        .map(|metadata| Some(metadata.permissions().mode() & 0o777))
-        .map_err(|error| {
-            GitveilError::io(
-                "read repository file metadata",
-                Some(path.join_to(root)),
-                &error,
-            )
-        })
+    confine::file_mode(root, path)
 }
 
 pub(crate) fn write_atomic(
@@ -244,69 +220,19 @@ pub(crate) fn write_atomic_with_fault<F: PublicationFault>(
     replace: bool,
     fault: &F,
 ) -> Result<()> {
-    confine::validate_managed_path(root, path)?;
-    let target = path.join_to(root);
-    let parent = target
-        .parent()
-        .ok_or_else(|| GitveilError::configuration("repository path has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
-        GitveilError::io(
-            "create repository configuration replacement",
-            Some(parent.to_path_buf()),
-            &error,
-        )
-    })?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))
-        .and_then(|()| temporary.write_all(bytes))
-        .and_then(|()| temporary.as_file_mut().sync_all())
-        .map_err(|error| {
-            GitveilError::io(
-                "write repository configuration replacement",
-                Some(target.clone()),
-                &error,
-            )
-        })?;
-    fault.check(path, PublicationPoint::BeforePersist)?;
-    if replace {
-        temporary.persist(&target).map_err(|error| {
-            GitveilError::io(
-                "replace repository configuration",
-                Some(target.clone()),
-                &error.error,
-            )
-        })?;
-    } else {
-        temporary.persist_noclobber(&target).map_err(|error| {
-            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
-                GitveilError::configuration(format!(
-                    "{path} already exists; init never replaces a manifest"
-                ))
-            } else {
-                GitveilError::io(
-                    "create repository configuration",
-                    Some(target.clone()),
-                    &error.error,
-                )
-            }
-        })?;
-    }
-    fault.check(path, PublicationPoint::BeforeDirectorySync)?;
-    sync_directory(parent)?;
-    Ok(())
+    confine::write_atomic_with_hooks(
+        root,
+        path,
+        bytes,
+        mode,
+        replace,
+        || fault.check(path, PublicationPoint::BeforePersist),
+        || fault.check(path, PublicationPoint::BeforeDirectorySync),
+    )
 }
 
 pub(crate) fn sync_directory(directory: &Path) -> Result<()> {
-    fs::File::open(directory)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| {
-            GitveilError::io(
-                "sync repository directory",
-                Some(PathBuf::from(directory)),
-                &error,
-            )
-        })
+    confine::sync_directory(directory)
 }
 
 #[cfg(test)]

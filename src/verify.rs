@@ -73,8 +73,9 @@ fn scan_plaintext_history(
     range: Option<&str>,
     report: &mut VerifyReport,
 ) -> Result<()> {
-    for commit in touching_commits(repository, entry.path(), range)? {
-        let Some(bytes) = repository.revision_blob(&commit, entry.path())? else {
+    let commits = touching_commits(repository, entry.path(), range)?;
+    for (commit, blob) in repository.revision_blobs_batch(&commits, entry.path())? {
+        let Some(bytes) = blob else {
             // The commit removed the path; nothing leaked by it.
             continue;
         };
@@ -105,8 +106,9 @@ fn scan_ciphertext_history(
     report: &mut VerifyReport,
 ) -> Result<()> {
     let cipher_path = entry.ciphertext_path();
-    for commit in touching_commits(repository, &cipher_path, range)? {
-        let Some(bytes) = repository.revision_blob(&commit, &cipher_path)? else {
+    let commits = touching_commits(repository, &cipher_path, range)?;
+    for (commit, blob) in repository.revision_blobs_batch(&commits, &cipher_path)? {
+        let Some(bytes) = blob else {
             // The commit removed the path; nothing to validate.
             continue;
         };

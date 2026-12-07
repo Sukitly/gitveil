@@ -7,7 +7,6 @@
 //! baseline (conservative mode).
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -135,20 +134,10 @@ impl Workspace {
         })
     }
 
-    /// Reads a workspace file after confinement validation; missing files
-    /// yield `None`.
+    /// Reads a workspace file directly through its confined descriptor; missing
+    /// files yield `None`.
     pub(crate) fn read(&self, path: &ManagedPath) -> Result<Option<Vec<u8>>> {
-        confine::validate_managed_path(&self.root, path)?;
-        let target = path.join_to(&self.root);
-        match fs::read(&target) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(GitveilError::io(
-                "read workspace file",
-                Some(target),
-                &error,
-            )),
-        }
+        confine::read_existing(&self.root, path, "read workspace file")
     }
 
     /// Atomically writes a plaintext file with owner-only permissions.
@@ -194,30 +183,7 @@ pub(crate) fn write_ciphertext_file(root: &Path, path: &ManagedPath, bytes: &[u8
 }
 
 fn write_managed_file(root: &Path, path: &ManagedPath, bytes: &[u8], mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    confine::validate_managed_path(root, path)?;
-    let target = path.join_to(root);
-    let parent = target
-        .parent()
-        .ok_or_else(|| GitveilError::configuration("workspace path has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
-        GitveilError::io(
-            "create workspace replacement",
-            Some(parent.to_path_buf()),
-            &error,
-        )
-    })?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))
-        .and_then(|()| temporary.write_all(bytes))
-        .and_then(|()| temporary.as_file_mut().sync_all())
-        .map_err(|error| GitveilError::io("write workspace file", Some(target.clone()), &error))?;
-    temporary
-        .persist(&target)
-        .map_err(|error| GitveilError::io("replace workspace file", Some(target), &error.error))?;
-    Ok(())
+    confine::write_atomic(root, path, bytes, mode, true)
 }
 
 fn find_manifest_root(start: &Path) -> Result<PathBuf> {

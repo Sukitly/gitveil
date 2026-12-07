@@ -171,7 +171,10 @@ fn init_preserves_git_process_failures_instead_of_reporting_a_root_error() {
     let output = command_output(&mut command);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("could not execute Git"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("could not start Git process"),
+        "stderr: {stderr}"
+    );
     assert!(!stderr.contains("run this command from a Git repository root"));
     assert!(!fixture.root().join(".gitveilrc.json").exists());
 }

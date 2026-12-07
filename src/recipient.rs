@@ -7,9 +7,10 @@ use bech32::primitives::decode::CheckedHrpstring;
 use bech32::{Bech32, Hrp};
 use thiserror::Error;
 
+use crate::slug::is_valid_slug;
+
 const AGE_RECIPIENT_HRP: Hrp = Hrp::parse_unchecked("age");
 const X25519_PUBLIC_KEY_BYTES: usize = 32;
-const POLICY_NAME_MAX_BYTES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AgeRecipient(String);
@@ -58,14 +59,7 @@ pub struct PolicyName(String);
 impl PolicyName {
     pub(crate) fn new(value: impl AsRef<str>) -> Result<Self, RecipientError> {
         let value = value.as_ref();
-        let mut characters = value.chars();
-        if value.len() > POLICY_NAME_MAX_BYTES
-            || !characters
-                .next()
-                .is_some_and(|value| value.is_ascii_lowercase())
-            || !characters
-                .all(|value| value.is_ascii_lowercase() || value.is_ascii_digit() || value == '-')
-        {
+        if !is_valid_slug(value) {
             return Err(RecipientError::InvalidPolicyName);
         }
         Ok(Self(value.to_owned()))

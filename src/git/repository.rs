@@ -1,15 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use semver::Version;
 
-use crate::error::{ErrorCategory, GitveilError, Result};
+use crate::error::{ErrorCategory, GitveilError, Result, SecretBytes};
 use crate::path::ManagedPath;
+use crate::runtime::run_capture;
 
 const MINIMUM_GIT_VERSION: Version = Version::new(2, 20, 0);
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+const GIT_META_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) enum RepositoryDiscoveryError {
     NotRepository,
@@ -240,40 +243,38 @@ impl Repository {
         Ok(None)
     }
 
-    pub(crate) fn revision_blob(
+    /// Reads blobs for `(commit, path)` pairs in a single `git cat-file --batch`
+    /// subprocess. Each commit is verified to exist as a commit object in the
+    /// same batch so corrupt or missing commits fail closed instead of looking
+    /// like a removed path.
+    pub(crate) fn revision_blobs_batch(
         &self,
-        revision: &str,
+        commits: &[String],
         path: &ManagedPath,
-    ) -> Result<Option<Vec<u8>>> {
-        if revision != "HEAD"
-            && (revision.len() > 64
-                || revision.is_empty()
-                || !revision
-                    .chars()
-                    .all(|character| character.is_ascii_hexdigit()))
-        {
-            return Err(GitveilError::configuration("invalid revision object id"));
+    ) -> Result<Vec<(String, Option<Vec<u8>>)>> {
+        if commits.is_empty() {
+            return Ok(Vec::new());
         }
-        // A Git failure must propagate: `verify` reads an absent blob as "this
-        // commit removed the path", so mapping failures to absence would make
-        // the history scan fail open.
-        let output = self.run_git_literal_path(["ls-tree", "-z", revision], path)?;
-        let Some(entry) = output
-            .split(|byte| *byte == 0)
-            .find(|entry| !entry.is_empty())
-        else {
-            return Ok(None);
-        };
-        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
-            return Err(protocol_error("invalid git ls-tree output"));
-        };
-        let metadata = std::str::from_utf8(&entry[..tab])
-            .map_err(|_| protocol_error("non-UTF-8 git ls-tree metadata"))?;
-        let oid = metadata
-            .split_whitespace()
-            .nth(2)
-            .ok_or_else(|| protocol_error("missing tree object id"))?;
-        self.cat_blob(oid).map(Some)
+        let mut request = Vec::new();
+        for commit in commits {
+            if commit != "HEAD"
+                && (commit.len() > 64
+                    || commit.is_empty()
+                    || !commit
+                        .chars()
+                        .all(|character| character.is_ascii_hexdigit()))
+            {
+                return Err(GitveilError::configuration("invalid revision object id"));
+            }
+            request.extend_from_slice(commit.as_bytes());
+            request.push(b'\n');
+            request.extend_from_slice(commit.as_bytes());
+            request.push(b':');
+            request.extend_from_slice(path.as_str().as_bytes());
+            request.push(b'\n');
+        }
+        let output = self.git_output(["cat-file", "--batch"], Some(&request))?;
+        parse_cat_file_batch(&output, commits)
     }
 
     fn cat_blob(&self, oid: &str) -> Result<Vec<u8>> {
@@ -329,69 +330,106 @@ impl Repository {
             .current_dir(&self.root)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .envs(environment.iter().map(|(key, value)| (key, value)))
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .args(args);
         if literal_paths {
             command.env("GIT_LITERAL_PATHSPECS", "1");
         }
-        let mut child = command.spawn().map_err(|error| {
-            GitveilError::new(
-                ErrorCategory::Process,
-                format!("could not start Git process: {}", error.kind()),
-            )
-        })?;
-        // Git interleaves reading stdin with writing stdout (for example
-        // `check-ignore --stdin`), so stdin must be written concurrently or
-        // both processes deadlock once the pipes fill.
-        let stdin_writer = if let Some(input) = input {
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| protocol_error("Git stdin unavailable"))?;
-            let input = input.to_vec();
-            Some(std::thread::spawn(move || stdin.write_all(&input)))
-        } else {
-            None
-        };
-        let output = child.wait_with_output().map_err(|error| {
-            GitveilError::new(
-                ErrorCategory::Process,
-                format!("could not wait for Git process: {}", error.kind()),
-            )
-        })?;
-        let stdin_result = stdin_writer
-            .map(|writer| {
-                writer
-                    .join()
-                    .map_err(|_| protocol_error("Git stdin writer failed"))?
-                    .map_err(|error| {
-                        GitveilError::new(
-                            ErrorCategory::Process,
-                            format!("could not write Git input: {}", error.kind()),
-                        )
-                    })
-            })
-            .transpose();
+        let secret_input = input.map(|bytes| SecretBytes::new(bytes.to_vec()));
+        let output = run_capture(command, secret_input.as_ref(), GIT_TIMEOUT, "Git")?;
         if output.status.success()
             || output
                 .status
                 .code()
                 .is_some_and(|code| accepted_nonzero_codes.contains(&code))
         {
-            // A failed Git command already reports the more specific error; a
-            // short stdin write only matters when Git claims success.
-            stdin_result?;
-            Ok(output.stdout)
+            Ok(output.stdout.copy_out())
         } else {
-            Err(git_failure(output.status.code(), &output.stderr))
+            Err(git_failure(output.status.code(), output.stderr.as_slice()))
         }
     }
+}
+
+enum BatchObject<'a> {
+    Missing,
+    Present {
+        object_type: &'a str,
+        body: &'a [u8],
+    },
+}
+
+fn next_batch_object<'a>(output: &'a [u8], cursor: &mut usize) -> Result<BatchObject<'a>> {
+    let Some(rel_nl) = output[*cursor..].iter().position(|byte| *byte == b'\n') else {
+        return Err(protocol_error("truncated git cat-file --batch output"));
+    };
+    let header = std::str::from_utf8(&output[*cursor..*cursor + rel_nl])
+        .map_err(|_| protocol_error("non-UTF-8 git cat-file --batch header"))?;
+    *cursor += rel_nl + 1;
+
+    if header.ends_with(" missing") {
+        return Ok(BatchObject::Missing);
+    }
+    let mut fields = header.split(' ');
+    let _oid = fields
+        .next()
+        .ok_or_else(|| protocol_error("missing object id in git cat-file --batch"))?;
+    let object_type = fields
+        .next()
+        .ok_or_else(|| protocol_error("missing object type in git cat-file --batch"))?;
+    let size = fields
+        .next()
+        .ok_or_else(|| protocol_error("missing object size in git cat-file --batch"))?
+        .parse::<usize>()
+        .map_err(|_| protocol_error("invalid object size in git cat-file --batch"))?;
+    if fields.next().is_some() {
+        return Err(protocol_error(
+            "unexpected trailing field in git cat-file --batch",
+        ));
+    }
+    let end = cursor
+        .checked_add(size)
+        .ok_or_else(|| protocol_error("object size overflow in git cat-file --batch"))?;
+    if end >= output.len() || output[end] != b'\n' {
+        return Err(protocol_error("truncated git cat-file --batch payload"));
+    }
+    let body = &output[*cursor..end];
+    *cursor = end + 1;
+    Ok(BatchObject::Present { object_type, body })
+}
+
+fn parse_cat_file_batch(
+    output: &[u8],
+    commits: &[String],
+) -> Result<Vec<(String, Option<Vec<u8>>)>> {
+    let mut cursor = 0_usize;
+    let mut results = Vec::with_capacity(commits.len());
+    for commit in commits {
+        match next_batch_object(output, &mut cursor)? {
+            BatchObject::Present {
+                object_type: "commit",
+                ..
+            } => {}
+            _ => {
+                return Err(GitveilError::new(
+                    ErrorCategory::Process,
+                    format!("Git revision {commit} is not a readable commit"),
+                ));
+            }
+        }
+        let blob = match next_batch_object(output, &mut cursor)? {
+            BatchObject::Present {
+                object_type: "blob",
+                body,
+            } => Some(body.to_vec()),
+            BatchObject::Missing | BatchObject::Present { .. } => None,
+        };
+        results.push((commit.clone(), blob));
+    }
+    if cursor != output.len() {
+        return Err(protocol_error(
+            "extra trailing bytes in git cat-file --batch",
+        ));
+    }
+    Ok(results)
 }
 
 fn parse_ignore_matches(
@@ -443,17 +481,14 @@ fn parse_ignore_matches(
 }
 
 fn git_version(start: &Path) -> Result<Version> {
-    let output = Command::new("git")
-        .current_dir(start)
-        .arg("version")
-        .output()
-        .map_err(|error| {
-            GitveilError::dependency(format!("Git executable unavailable: {}", error.kind()))
-        })?;
+    let mut command = Command::new("git");
+    command.current_dir(start).arg("version");
+    let output = run_capture(command, None, GIT_META_TIMEOUT, "Git")
+        .map_err(|_| GitveilError::dependency("Git executable unavailable"))?;
     if !output.status.success() {
         return Err(GitveilError::dependency("Git version check failed"));
     }
-    let text = std::str::from_utf8(&output.stdout)
+    let text = std::str::from_utf8(output.stdout.as_slice())
         .map_err(|_| GitveilError::dependency("Git version output is not UTF-8"))?;
     let token = text
         .split_whitespace()
@@ -473,16 +508,10 @@ fn git_text<const N: usize>(
     start: &Path,
     args: [&str; N],
 ) -> std::result::Result<String, RepositoryDiscoveryError> {
-    let output = Command::new("git")
-        .current_dir(start)
-        .args(args)
-        .output()
-        .map_err(|error| {
-            RepositoryDiscoveryError::Failure(GitveilError::new(
-                ErrorCategory::Process,
-                format!("could not execute Git: {}", error.kind()),
-            ))
-        })?;
+    let mut command = Command::new("git");
+    command.current_dir(start).args(args);
+    let output = run_capture(command, None, GIT_META_TIMEOUT, "Git")
+        .map_err(RepositoryDiscoveryError::Failure)?;
     if !output.status.success() {
         let code = output.status.code().unwrap_or(-1);
         if code == 128 {
@@ -493,7 +522,7 @@ fn git_text<const N: usize>(
             format!("Git repository discovery failed with exit code {code}"),
         )));
     }
-    String::from_utf8(output.stdout)
+    std::str::from_utf8(output.stdout.as_slice())
         .map(|value| value.trim_end_matches(['\r', '\n']).to_owned())
         .map_err(|_| {
             RepositoryDiscoveryError::Failure(protocol_error("non-UTF-8 Git repository path"))
@@ -559,13 +588,15 @@ mod tests {
     // failure must therefore surface as an error, never as absence, or the
     // history scan fails open.
     #[test]
-    fn revision_blob_propagates_git_failures_instead_of_reporting_absence() {
+    fn revision_blobs_batch_propagates_missing_commits_instead_of_reporting_absence() {
         let (_root, repository) = ephemeral_repository();
         let path = ManagedPath::new(".env.gitveil").expect("path");
         let missing_commit = "d".repeat(40);
         assert!(
-            repository.revision_blob(&missing_commit, &path).is_err(),
-            "a failing git ls-tree must propagate as an error"
+            repository
+                .revision_blobs_batch(&[missing_commit], &path)
+                .is_err(),
+            "a missing commit must fail closed instead of reporting path absence"
         );
     }
 

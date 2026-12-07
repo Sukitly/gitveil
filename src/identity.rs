@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -390,22 +390,7 @@ impl Drop for StagedSecret {
         if !metadata.is_file() || metadata.nlink() != 1 {
             return;
         }
-        let length = metadata.len();
-        if file.seek(SeekFrom::Start(0)).is_err() {
-            return;
-        }
-        let zeros = [0_u8; 8192];
-        let mut written = 0_u64;
-        while written < length {
-            let Ok(count) = usize::try_from((length - written).min(zeros.len() as u64)) else {
-                break;
-            };
-            if file.write_all(&zeros[..count]).is_err() {
-                break;
-            }
-            written += count as u64;
-        }
-        let _ = file.sync_all();
+        crate::confine::wipe_open_file(&mut file);
     }
 }
 

@@ -241,6 +241,46 @@ fn toml_layout_merges_inline_comments_attached_to_different_keys() {
 }
 
 #[test]
+fn comment_dividers_are_not_misidentified_as_conflict_markers() {
+    let dotenv =
+        parse(SourceFormat::Dotenv, b"# =======\nA=one\n").expect("dotenv comment divider");
+    assert_eq!(dotenv.root().mapping_keys(), Some(vec!["A"]));
+
+    let yaml = parse(SourceFormat::Yaml, b"# =======\na: one\n").expect("yaml comment divider");
+    assert_eq!(yaml.root().mapping_keys(), Some(vec!["a"]));
+
+    let toml =
+        parse(SourceFormat::Toml, b"# =======\na = \"one\"\n").expect("toml comment divider");
+    assert_eq!(toml.root().mapping_keys(), Some(vec!["a"]));
+}
+
+#[test]
+fn debug_formatting_redacts_decrypted_comments_and_template_bodies() {
+    let canary = "top-secret-comment-canary";
+    let cases = [
+        (
+            SourceFormat::Dotenv,
+            format!("# {canary}\nA=val # inline {canary}\n# tail {canary}\n"),
+        ),
+        (SourceFormat::Yaml, format!("# {canary}\na: val\n")),
+        (SourceFormat::Toml, format!("# {canary}\na = \"val\"\n")),
+    ];
+    for (format, body) in cases {
+        let doc = parse(format, body.as_bytes()).expect("parse");
+        let debug_doc = format!("{doc:?}");
+        let debug_layout = format!("{:?}", doc.layout());
+        assert!(
+            !debug_doc.contains(canary),
+            "{format:?} SourceDocument Debug leaked comment: {debug_doc}"
+        );
+        assert!(
+            !debug_layout.contains(canary),
+            "{format:?} Layout Debug leaked comment: {debug_layout}"
+        );
+    }
+}
+
+#[test]
 fn unresolved_conflict_markers_are_rejected() {
     let input = b"<<<<<<< ours\nA=one\n=======\nA=two\n>>>>>>> theirs\n";
     assert!(parse(SourceFormat::Dotenv, input).is_err());

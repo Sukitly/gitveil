@@ -269,10 +269,20 @@ impl Placeholder {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Template {
     body: String,
     placeholders: Vec<Placeholder>,
+}
+
+impl fmt::Debug for Template {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Template")
+            .field("body", &"<redacted>")
+            .field("placeholders", &self.placeholders.len())
+            .finish()
+    }
 }
 
 impl Template {
@@ -289,13 +299,26 @@ impl Template {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DotenvLayout {
     pub key: String,
     pub(crate) exported: bool,
     pub(crate) quote: QuoteStyle,
     pub(crate) leading: Vec<String>,
     pub(crate) inline_comment: Option<String>,
+}
+
+impl fmt::Debug for DotenvLayout {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DotenvLayout")
+            .field("key", &self.key)
+            .field("exported", &self.exported)
+            .field("quote", &self.quote)
+            .field("leading_lines", &self.leading.len())
+            .field("has_inline_comment", &self.inline_comment.is_some())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,7 +329,7 @@ pub enum QuoteStyle {
     Double,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
     line_ending: LineEnding,
     trailing_newline: bool,
@@ -315,6 +338,19 @@ pub struct Layout {
     #[serde(default)]
     dotenv: Vec<DotenvLayout>,
     template: Option<Template>,
+}
+
+impl fmt::Debug for Layout {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Layout")
+            .field("line_ending", &self.line_ending)
+            .field("trailing_newline", &self.trailing_newline)
+            .field("preamble_comment_count", &self.preamble_comments.len())
+            .field("dotenv", &self.dotenv)
+            .field("template", &self.template)
+            .finish()
+    }
 }
 
 impl Drop for Layout {
