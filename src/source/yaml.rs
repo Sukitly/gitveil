@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+
 use serde::de::DeserializeSeed;
 use yaml_edit::{Mapping, YamlFile, YamlNode};
 
 use super::strict::NodeSeed;
 use super::{
-    Layout, LineEnding, Node, NodePath, Placeholder, Scalar, SourceDocument, SourceError, Template,
+    Layout, LineEnding, Node, NodePath, Placeholder, RawScalar, Scalar, SourceDocument,
+    SourceError, Template,
 };
 use crate::config::SourceFormat;
 
@@ -38,22 +41,24 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
             return Err(SourceError::LayoutMismatch(path));
         }
     }
-    let placeholders = replacements
-        .into_iter()
-        .map(
-            |replacement| match root.at_path(&replacement.path).and_then(Node::scalar) {
-                Some(scalar) => Placeholder::with_raw(
-                    replacement.token,
-                    replacement.path,
-                    replacement.raw_source,
-                    scalar.clone(),
-                ),
-                None => Placeholder::new(replacement.token, replacement.path),
-            },
-        )
-        .collect();
+    let mut placeholders = Vec::with_capacity(replacements.len());
+    let mut raw_scalars = BTreeMap::new();
+    for replacement in replacements {
+        if let Some(scalar) = root.at_path(&replacement.path).and_then(Node::scalar) {
+            raw_scalars.insert(
+                replacement.path.clone(),
+                RawScalar::new(replacement.raw_source, scalar.clone()),
+            );
+        }
+        placeholders.push(Placeholder::new(replacement.token, replacement.path));
+    }
     layout.set_template(Template::new(body, placeholders));
-    Ok(SourceDocument::new(SourceFormat::Yaml, root, layout))
+    Ok(SourceDocument::with_raw_scalars(
+        SourceFormat::Yaml,
+        root,
+        layout,
+        raw_scalars,
+    ))
 }
 
 pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError> {
@@ -66,14 +71,16 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
 
     let exact_match = template_matches_structure(template, document.root());
     if exact_match {
-        let output = substitute_single_pass(template, document.root(), false)?;
+        let output =
+            substitute_single_pass(template, document.root(), document.raw_scalars(), false)?;
         return Ok(document.layout().line_ending().apply(&output).into_bytes());
     }
 
     // Structural change (e.g. concurrent key addition or deletion): substitute
     // surviving placeholders into a valid CST, then reconcile the mapping via
     // `yaml-edit` to preserve existing comments and formatting.
-    let populated = substitute_single_pass(template, document.root(), true)?;
+    let populated =
+        substitute_single_pass(template, document.root(), document.raw_scalars(), true)?;
     let syntax = populated
         .parse::<YamlFile>()
         .map_err(|error| generate_error(error.to_string()))?;
@@ -142,6 +149,7 @@ fn count_leaves(node: &Node, count: &mut usize) {
 fn substitute_single_pass(
     template: &Template,
     root: &Node,
+    raw_scalars: &BTreeMap<NodePath, RawScalar>,
     allow_missing: bool,
 ) -> Result<String, SourceError> {
     let body = template.body();
@@ -151,13 +159,19 @@ fn substitute_single_pass(
             return Err(SourceError::LayoutMismatch(placeholder.path().clone()));
         };
         let end = start + placeholder.token().len();
+        let raw_entry = raw_scalars.get(placeholder.path());
         let replacement = match root.at_path(placeholder.path()) {
             Some(node) => match node.scalar() {
                 Some(scalar) => {
-                    if let Some(raw) = placeholder.preserved_raw(scalar) {
+                    if let Some(raw) = raw_entry.and_then(|entry| entry.preserved_raw(scalar)) {
                         raw.to_owned()
                     } else {
-                        render_scalar_in_context(node, body, start, placeholder.raw_source())?
+                        render_scalar_in_context(
+                            node,
+                            body,
+                            start,
+                            raw_entry.map(RawScalar::raw_source),
+                        )?
                     }
                 }
                 None if allow_missing => "null".to_owned(),
@@ -450,8 +464,8 @@ fn render_scalar_in_context(
     if let Some(Scalar::String(text) | Scalar::DateTime(text)) = node.scalar() {
         if text.contains('\n') || text.contains('\r') {
             let in_flow = is_in_flow_context(body, token_start);
-            let was_literal_block = original_raw.is_some_and(|raw| raw.starts_with('|'));
-            if !in_flow && was_literal_block && can_render_literal_block(text) {
+            let prefer_literal_block = original_raw.is_none_or(|raw| raw.starts_with('|'));
+            if !in_flow && prefer_literal_block && can_render_literal_block(text) {
                 let base_indent = line_leading_spaces(body, token_start);
                 return Ok(render_literal_block_scalar(text, base_indent + 2));
             }

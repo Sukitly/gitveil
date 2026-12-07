@@ -370,6 +370,19 @@ fn same_key_conflict_writes_markers_to_plaintext_and_normalizes_ciphertext() {
     assert!(plaintext.contains("A=theirs-value"));
     assert!(plaintext.contains(">>>>>>> theirs"));
 
+    // Status after ConflictWritten must guide the user to edit plaintext and
+    // run `gitveil seal`, not `gitveil resolve` again.
+    let status = fixture.run_gitveil(&["status"]);
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_out.contains("conflict markers in plaintext") && status_out.contains("gitveil seal"),
+        "status after conflict markers should direct to seal: {status_out}"
+    );
+    assert!(
+        !status_out.contains("gitveil resolve"),
+        "status after conflict markers must not loop back to resolve: {status_out}"
+    );
+
     // Working ciphertext is normalized to the valid ours side so a later
     // seal has an incremental baseline.
     assert_eq!(read(&fixture, "secret.env.gitveil"), ours_cipher);
@@ -503,5 +516,18 @@ fn resolve_preserves_theirs_top_comment_edit_when_ours_adds_a_yaml_key() {
     assert!(
         resolved.contains("b: 2"),
         "ours key addition must be preserved:\n{resolved}"
+    );
+}
+
+#[test]
+fn partial_conflict_preserves_auto_merged_keys_outside_markers() {
+    let fixture = conflicted_fixture("A=ours\nB=base\nC=ours-only\n", "A=theirs\nB=theirs-only\n");
+    let resolved = fixture.run_gitveil(&["resolve"]);
+    assert_eq!(resolved.status.code(), Some(1), "conflict exits non-zero");
+
+    let plaintext = String::from_utf8(read(&fixture, "secret.env")).expect("utf-8");
+    assert_eq!(
+        plaintext,
+        "<<<<<<< ours\nA=ours\n=======\nA=theirs\n>>>>>>> theirs\nB=theirs-only\nC=ours-only\n"
     );
 }

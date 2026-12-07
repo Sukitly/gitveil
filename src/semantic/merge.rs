@@ -40,6 +40,127 @@ impl fmt::Debug for Conflict {
     }
 }
 
+pub(crate) struct PartialMerge {
+    pub ours_merged: Node,
+    pub theirs_merged: Node,
+    pub conflicts: Vec<Conflict>,
+    pub has_root_or_order_conflict: bool,
+}
+
+pub(crate) fn merge_partial(base: &Node, ours: &Node, theirs: &Node) -> PartialMerge {
+    let mut conflicts = Vec::new();
+    let mut has_root_or_order_conflict = false;
+    let (ours_node, theirs_node) = merge_partial_at(
+        &NodePath::root(),
+        Some(base),
+        Some(ours),
+        Some(theirs),
+        &mut conflicts,
+        &mut has_root_or_order_conflict,
+    );
+    PartialMerge {
+        ours_merged: ours_node.unwrap_or_else(|| Node::Mapping(IndexMap::new())),
+        theirs_merged: theirs_node.unwrap_or_else(|| Node::Mapping(IndexMap::new())),
+        conflicts,
+        has_root_or_order_conflict,
+    }
+}
+
+fn merge_partial_at(
+    path: &NodePath,
+    base: Option<&Node>,
+    ours: Option<&Node>,
+    theirs: Option<&Node>,
+    conflicts: &mut Vec<Conflict>,
+    has_root_or_order_conflict: &mut bool,
+) -> (Option<Node>, Option<Node>) {
+    if ours == theirs {
+        return (ours.cloned(), ours.cloned());
+    }
+    if ours == base {
+        return (theirs.cloned(), theirs.cloned());
+    }
+    if theirs == base {
+        return (ours.cloned(), ours.cloned());
+    }
+
+    match (base, ours, theirs) {
+        (
+            Some(Node::Mapping(base_values)),
+            Some(Node::Mapping(our_values)),
+            Some(Node::Mapping(their_values)),
+        ) => {
+            let (order, order_conflict) = merged_order(base_values, our_values, their_values);
+            if order_conflict {
+                *has_root_or_order_conflict = true;
+                conflicts.push(Conflict { path: path.clone() });
+            }
+            let mut ours_merged = IndexMap::new();
+            let mut theirs_merged = IndexMap::new();
+            for key in order {
+                let (o_val, t_val) = merge_partial_at(
+                    &path.child_key(&key),
+                    base_values.get(&key),
+                    our_values.get(&key),
+                    their_values.get(&key),
+                    conflicts,
+                    has_root_or_order_conflict,
+                );
+                if let Some(value) = o_val {
+                    ours_merged.insert(key.clone(), value);
+                }
+                if let Some(value) = t_val {
+                    theirs_merged.insert(key, value);
+                }
+            }
+            (
+                Some(Node::Mapping(ours_merged)),
+                Some(Node::Mapping(theirs_merged)),
+            )
+        }
+        (
+            Some(Node::Tagged {
+                tag: base_tag,
+                value: base,
+            }),
+            Some(Node::Tagged {
+                tag: our_tag,
+                value: ours,
+            }),
+            Some(Node::Tagged {
+                tag: their_tag,
+                value: theirs,
+            }),
+        ) if base_tag == our_tag && base_tag == their_tag => {
+            let (o_val, t_val) = merge_partial_at(
+                path,
+                Some(base),
+                Some(ours),
+                Some(theirs),
+                conflicts,
+                has_root_or_order_conflict,
+            );
+            (
+                o_val.map(|value| Node::Tagged {
+                    tag: base_tag.clone(),
+                    value: Box::new(value),
+                }),
+                t_val.map(|value| Node::Tagged {
+                    tag: base_tag.clone(),
+                    value: Box::new(value),
+                }),
+            )
+        }
+        _ => {
+            if path.segments().is_empty() {
+                *has_root_or_order_conflict = true;
+            }
+            conflicts.push(Conflict { path: path.clone() });
+            (ours.cloned(), theirs.cloned())
+        }
+    }
+}
+
 pub fn merge(base: &Node, ours: &Node, theirs: &Node) -> MergeResult {
     let mut conflicts = Vec::new();
     let merged = merge_at(

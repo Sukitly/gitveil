@@ -191,13 +191,14 @@ fn merge_documents(
     let structural_diff = local_keys != remote_keys;
     let residual = choose_residual_layout(local, remote, baseline, structural_diff, conflicts);
     let layout = assemble_layout(&merged, residual, local, remote);
+    let raw_scalars = assemble_raw_scalars(&merged, local, remote);
     let root = Node::Mapping(
         merged
             .into_iter()
             .map(|(key, (node, _))| (key, node))
             .collect(),
     );
-    SourceDocument::new(local.format(), root, layout)
+    SourceDocument::with_raw_scalars(local.format(), root, layout, raw_scalars)
 }
 
 enum Arbitration {
@@ -330,38 +331,32 @@ fn assemble_layout(
     }
     let mut layout = residual;
     layout.set_dotenv(entries);
-    if let Some(template) = layout.template_mut() {
-        for placeholder in template.placeholders_mut() {
-            let unit = placeholder.path().top_level_unit();
-            let chosen_side = merged.get(unit).map_or(Side::Local, |(_, side)| *side);
-            let (primary, secondary) = match chosen_side {
-                Side::Local => (local, remote),
-                Side::Remote => (remote, local),
-            };
-            let source_placeholder = primary
-                .layout()
-                .template()
-                .and_then(|t| {
-                    t.placeholders()
-                        .iter()
-                        .find(|p| p.path() == placeholder.path())
-                })
-                .or_else(|| {
-                    secondary.layout().template().and_then(|t| {
-                        t.placeholders()
-                            .iter()
-                            .find(|p| p.path() == placeholder.path())
-                    })
-                });
-            if let Some(src) = source_placeholder {
-                placeholder.set_raw(
-                    src.raw_source().map(str::to_owned),
-                    src.original_scalar().cloned(),
-                );
+    layout
+}
+
+fn assemble_raw_scalars(
+    merged: &IndexMap<String, (Node, Side)>,
+    local: &SourceDocument,
+    remote: &SourceDocument,
+) -> std::collections::BTreeMap<crate::source::NodePath, crate::source::RawScalar> {
+    let mut out = std::collections::BTreeMap::new();
+    for (unit, (_, side)) in merged {
+        let (primary, secondary) = match side {
+            Side::Local => (local, remote),
+            Side::Remote => (remote, local),
+        };
+        for (path, raw) in secondary.raw_scalars() {
+            if path.top_level_unit() == unit.as_str() {
+                out.insert(path.clone(), raw.clone());
+            }
+        }
+        for (path, raw) in primary.raw_scalars() {
+            if path.top_level_unit() == unit.as_str() {
+                out.insert(path.clone(), raw.clone());
             }
         }
     }
-    layout
+    out
 }
 
 #[cfg(test)]

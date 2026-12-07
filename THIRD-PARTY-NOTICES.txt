@@ -11,8 +11,8 @@ Component Index
 ---------------
 
 - aead 0.6.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits | [1], [2]
-- age 0.13.0 | MIT OR Apache-2.0 | https://github.com/str4d/rage | [SPDX]
-- age-core 0.13.0 | MIT OR Apache-2.0 | https://github.com/str4d/rage | [SPDX]
+- age 0.13.0 | MIT OR Apache-2.0 | https://github.com/str4d/rage | [114], [115], [1]
+- age-core 0.13.0 | MIT OR Apache-2.0 | https://github.com/str4d/rage | [114], [116], [1]
 - aho-corasick 1.1.5 | Unlicense OR MIT | https://github.com/BurntSushi/aho-corasick | [3], [4]
 - anstream 1.0.1 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git | [5], [6]
 - anstyle 1.0.15 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git | [7], [6]
@@ -41,7 +41,7 @@ Component Index
 - cmov 0.5.4 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils | [24], [25]
 - colorchoice 1.0.6 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git | [7], [6]
 - const-oid 0.10.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats | [1], [26]
-- cookie-factory 0.3.3 | MIT | https://github.com/rust-bakery/cookie-factory | [SPDX]
+- cookie-factory 0.3.3 | MIT | https://github.com/rust-bakery/cookie-factory | [117]
 - countme 3.0.1 | MIT OR Apache-2.0 | https://github.com/matklad/countme | [8], [15]
 - cpubits 0.1.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils | [1], [27]
 - cpufeatures 0.3.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils | [1], [26]
@@ -62,7 +62,7 @@ Component Index
 - find-crate 0.6.3 | Apache-2.0 OR MIT | https://github.com/taiki-e/find-crate | [40], [15]
 - fluent 0.17.0 | Apache-2.0 OR MIT | https://github.com/projectfluent/fluent-rs | [41], [42]
 - fluent-bundle 0.16.0 | Apache-2.0 OR MIT | https://github.com/projectfluent/fluent-rs | [41], [42]
-- fluent-langneg 0.13.1 | Apache-2.0 OR MIT | https://github.com/projectfluent/fluent-langneg-rs | [SPDX]
+- fluent-langneg 0.13.1 | Apache-2.0 OR MIT | https://github.com/projectfluent/fluent-langneg-rs | [118], [119], [1]
 - fluent-syntax 0.12.0 | Apache-2.0 OR MIT | https://github.com/projectfluent/fluent-rs | [41], [42]
 - foldhash 0.2.0 | Zlib | https://github.com/orlp/foldhash | [43]
 - futures 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs | [44], [45]
@@ -91,8 +91,8 @@ Component Index
 - indexmap 2.14.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/indexmap | [8], [56]
 - inout 0.2.6 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils | [1], [57]
 - intl-memoizer 0.5.3 | Apache-2.0 OR MIT | https://github.com/projectfluent/fluent-rs | [41], [42]
-- intl_pluralrules 7.0.2 | Apache-2.0/MIT | https://github.com/zbraniecki/pluralrules | [SPDX]
-- io_tee 0.1.1 | MIT OR Apache-2.0 | https://github.com/TheOnlyMrCat/io_tee | [SPDX]
+- intl_pluralrules 7.0.2 | Apache-2.0/MIT | https://github.com/zbraniecki/pluralrules | [120], [121], [1]
+- io_tee 0.1.1 | MIT OR Apache-2.0 | https://github.com/TheOnlyMrCat/io_tee | [122], [123], [1]
 - is_terminal_polyfill 1.70.2 | MIT OR Apache-2.0 | https://github.com/polyfill-rs/is_terminal_polyfill | [7], [6]
 - itoa 1.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa | [14], [15]
 - keccak 0.2.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/sponges | [1], [58]
@@ -128,7 +128,7 @@ Component Index
 - proc-macro-error3 3.1.1 | MIT OR Apache-2.0 | https://github.com/gamma0987/proc-macro-error3 | [74], [75]
 - proc-macro2 1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 | [14], [15]
 - quote 1.0.47 | MIT OR Apache-2.0 | https://github.com/dtolnay/quote | [14], [15]
-- r-efi 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | https://github.com/r-efi/r-efi | [SPDX]
+- r-efi 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | https://github.com/r-efi/r-efi | [124], [125], [1]
 - rand 0.10.4 | MIT OR Apache-2.0 | https://github.com/rust-random/rand | [76], [77]
 - rand_core 0.10.1 | MIT OR Apache-2.0 | https://github.com/rust-random/rand_core | [78], [79]
 - redox_syscall 0.5.18 | MIT | https://gitlab.redox-os.org/redox-os/syscall | [80]
@@ -204,7 +204,7 @@ Component Index
 - wnaf 0.14.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/elliptic-curves | [1], [112]
 - x-wing 0.1.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/KEMs/tree/master/x-wing | [1], [65]
 - x25519-dalek 3.0.0 | BSD-3-Clause | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek | [113]
-- yaml-edit 0.3.6 | Apache-2.0 | https://github.com/jelmer/yaml-edit | [SPDX]
+- yaml-edit 0.3.6 | Apache-2.0 | https://github.com/jelmer/yaml-edit | [126], [1]
 - yaml_serde 0.10.7 | MIT OR Apache-2.0 | https://github.com/yaml/yaml-serde | [14], [15]
 - zerofrom 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x | [97]
 - zeroize 1.9.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils | [24], [58]
@@ -259,6 +259,13 @@ License and Notice Texts
   - universal-hash 0.6.1 (LICENSE-APACHE)
   - wnaf 0.14.1 (LICENSE-APACHE)
   - x-wing 0.1.1 (LICENSE-APACHE)
+  - age 0.13.0 (SPDX Apache-2.0)
+  - age-core 0.13.0 (SPDX Apache-2.0)
+  - fluent-langneg 0.13.1 (SPDX Apache-2.0)
+  - intl_pluralrules 7.0.2 (SPDX Apache-2.0)
+  - io_tee 0.1.1 (SPDX Apache-2.0)
+  - r-efi 7.2.0 (SPDX Apache-2.0)
+  - yaml-edit 0.3.6 (SPDX Apache-2.0)
 ------------------------------------------------------------------------
                               Apache License
                         Version 2.0, January 2004
@@ -7320,3 +7327,230 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+========================================================================
+[114] Applies to:
+  - age 0.13.0 (SPDX MIT)
+  - age-core 0.13.0 (SPDX MIT)
+------------------------------------------------------------------------
+MIT License
+
+Copyright (c) Jack Grigg <thestr4d@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================================================
+[115] Applies to:
+  - age 0.13.0 (SPDX Apache-2.0 notice)
+------------------------------------------------------------------------
+Apache License, Version 2.0 Attribution Notice
+
+Component: age 0.13.0
+Copyright: Jack Grigg <thestr4d@gmail.com>
+Licensed under the Apache License, Version 2.0 (see full license text below).
+
+========================================================================
+[116] Applies to:
+  - age-core 0.13.0 (SPDX Apache-2.0 notice)
+------------------------------------------------------------------------
+Apache License, Version 2.0 Attribution Notice
+
+Component: age-core 0.13.0
+Copyright: Jack Grigg <thestr4d@gmail.com>
+Licensed under the Apache License, Version 2.0 (see full license text below).
+
+========================================================================
+[117] Applies to:
+  - cookie-factory 0.3.3 (SPDX MIT)
+------------------------------------------------------------------------
+MIT License
+
+Copyright (c) Geoffroy Couprie <geo.couprie@gmail.com>, Pierre Chifflier <chifflier@wzdftpd.net>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================================================
+[118] Applies to:
+  - fluent-langneg 0.13.1 (SPDX MIT)
+------------------------------------------------------------------------
+MIT License
+
+Copyright (c) Zibi Braniecki <gandalf@mozilla.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================================================
+[119] Applies to:
+  - fluent-langneg 0.13.1 (SPDX Apache-2.0 notice)
+------------------------------------------------------------------------
+Apache License, Version 2.0 Attribution Notice
+
+Component: fluent-langneg 0.13.1
+Copyright: Zibi Braniecki <gandalf@mozilla.com>
+Licensed under the Apache License, Version 2.0 (see full license text below).
+
+========================================================================
+[120] Applies to:
+  - intl_pluralrules 7.0.2 (SPDX MIT)
+------------------------------------------------------------------------
+MIT License
+
+Copyright (c) Kekoa Riggin <kekoariggin@gmail.com>, Zibi Braniecki <zbraniecki@mozilla.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================================================
+[121] Applies to:
+  - intl_pluralrules 7.0.2 (SPDX Apache-2.0 notice)
+------------------------------------------------------------------------
+Apache License, Version 2.0 Attribution Notice
+
+Component: intl_pluralrules 7.0.2
+Copyright: Kekoa Riggin <kekoariggin@gmail.com>, Zibi Braniecki <zbraniecki@mozilla.com>
+Licensed under the Apache License, Version 2.0 (see full license text below).
+
+========================================================================
+[122] Applies to:
+  - io_tee 0.1.1 (SPDX MIT)
+------------------------------------------------------------------------
+MIT License
+
+Copyright (c) The io_tee contributors (https://github.com/TheOnlyMrCat/io_tee)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================================================
+[123] Applies to:
+  - io_tee 0.1.1 (SPDX Apache-2.0 notice)
+------------------------------------------------------------------------
+Apache License, Version 2.0 Attribution Notice
+
+Component: io_tee 0.1.1
+Copyright: The io_tee contributors (https://github.com/TheOnlyMrCat/io_tee)
+Licensed under the Apache License, Version 2.0 (see full license text below).
+
+========================================================================
+[124] Applies to:
+  - r-efi 7.2.0 (SPDX MIT)
+------------------------------------------------------------------------
+MIT License
+
+Copyright (c) The r-efi contributors (https://github.com/r-efi/r-efi)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================================================
+[125] Applies to:
+  - r-efi 7.2.0 (SPDX Apache-2.0 notice)
+------------------------------------------------------------------------
+Apache License, Version 2.0 Attribution Notice
+
+Component: r-efi 7.2.0
+Copyright: The r-efi contributors (https://github.com/r-efi/r-efi)
+Licensed under the Apache License, Version 2.0 (see full license text below).
+
+========================================================================
+[126] Applies to:
+  - yaml-edit 0.3.6 (SPDX Apache-2.0 notice)
+------------------------------------------------------------------------
+Apache License, Version 2.0 Attribution Notice
+
+Component: yaml-edit 0.3.6
+Copyright: Jelmer Vernooĳ <jelmer@debian.org>
+Licensed under the Apache License, Version 2.0 (see full license text below).

@@ -47,10 +47,11 @@ Unwrapping verifies both the version byte and constant-time equality of the reci
 
 ### Scalar Leaf Plaintext
 
-Each scalar leaf in `data` is encoded as a 4-byte big-endian unpadded length prefix, followed by a 1-byte type tag and its payload, then zero-padded (`0x00`) to the next multiple of 32 bytes before encryption:
+Each scalar leaf in `data` is encoded as a 4-byte big-endian unpadded length prefix, followed by a 1-byte type tag and payload (plus an optional original source literal when tag bit `0x80` is set), then zero-padded (`0x00`) to the next multiple of 32 bytes before encryption:
 
 ```text
-u32_be(1 + len(payload)) || tag (1 byte) || payload || 0x00 * pad
+Without raw literal: u32_be(1 + len(payload)) || tag || payload || 0x00 * pad
+With raw literal:    u32_be(1 + 4 + len(payload) + len(raw)) || (tag | 0x80) || u32_be(len(payload)) || payload || raw_utf8 || 0x00 * pad
 ```
 
 | Tag | Type | Payload |
@@ -62,7 +63,9 @@ u32_be(1 + len(payload)) || tag (1 byte) || payload || 0x00 * pad
 | `0x05` | Null | Empty |
 | `0x06` | DateTime | RFC 3339 / TOML UTF-8 bytes |
 
-Bucket padding ensures that `null`, `bool`, empty strings, and all short scalars up to 27 bytes produce identical 32-byte padded plaintexts (and identical `GV2[...]` ciphertext lengths), concealing scalar types and exact lengths for short secrets. Coarse bucket size (32-byte multiples) remains observable for longer values.
+Keeping optional original source literals (`'single'`, `0x1F`, `1_000`, `\u00e9`, etc.) inside each bucket-padded leaf plaintext guarantees that `layout` remains strictly structural (zero copies of any secret value) and stays byte-for-byte unchanged across pure value edits.
+
+Bucket padding ensures that `null`, `bool`, empty strings, and short scalars produce identical 32-byte padded plaintexts (and identical `GV2[...]` ciphertext lengths), concealing scalar types and exact lengths for short secrets. Coarse bucket size (32-byte multiples) remains observable for longer values.
 
 ### Leaf AAD
 
