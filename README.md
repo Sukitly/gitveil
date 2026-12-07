@@ -134,7 +134,7 @@ gitveil recipient remove fp:0123456789abcdef
 gitveil recipient rotate --policy team
 ```
 
-Editing `.gitveilrc.json` by hand grants nothing: an unnamed recipient is never wrapped, residual drift keeps `seal` fail-closed until converged explicitly, and first-time encryption requires the policy's exact recipient set to be locally trusted in `.git/gitveil/trust.json` (approved automatically by `init`, `policy add`, and `recipient add/remove`, or explicitly via `gitveil policy trust <policy>`).
+Editing `.gitveilrc.json` by hand grants nothing: an unnamed recipient is never wrapped, residual drift keeps `seal` fail-closed until converged explicitly, and first-time encryption requires the policy's exact recipient set to be locally trusted in `.git/gitveil/trust.json` (approved automatically by `init` and `policy add`, updated by `recipient add/remove` only when the prior policy was already locally trusted and every affected file converged, or approved explicitly via `gitveil policy trust <policy>`).
 
 ## Daily usage
 
