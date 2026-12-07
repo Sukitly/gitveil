@@ -722,3 +722,62 @@ fn removing_an_envelopes_last_recipient_is_refused_with_zero_side_effects() {
     assert_eq!(read(&fixture, "secret.env.gitveil"), ciphertext);
     assert_eq!(read(&fixture, ".gitveilrc.json"), manifest);
 }
+
+// Hand-editing `.gitveilrc.json` to inject an untrusted recipient into a
+// policy must never be silently approved into `.git/gitveil/trust.json` by a
+// subsequent `gitveil recipient add` for an unrelated teammate.
+#[test]
+fn recipient_add_never_auto_trusts_injected_manifest_recipients() {
+    let fixture = GitFixture::new();
+    fixture.initialize();
+    let injected = foreign_recipient();
+    let teammate = foreign_recipient();
+    let first = fixture.recipient().to_owned();
+
+    // Register a predeclared unsealed path via `gitveil add` so `.gitignore`
+    // protects it and `team` starts locally trusted for `[first]`.
+    assert_success(
+        fixture.run_gitveil(&["add", "pending.env", "--format", "dotenv"]),
+        "add pending.env",
+    );
+
+    // Simulate a hand-edit or pulled commit injecting an untrusted recipient
+    // into `.gitveilrc.json` without updating `.git/gitveil/trust.json`.
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&read(&fixture, ".gitveilrc.json")).expect("parse manifest");
+    manifest["recipientPolicies"]["team"]["age"] =
+        serde_json::json!([first.as_str(), injected.as_str()]);
+    fs::write(
+        fixture.root().join(".gitveilrc.json"),
+        serde_json::to_vec_pretty(&manifest).expect("serialize tampered manifest"),
+    )
+    .expect("write tampered manifest");
+
+    // Adding a legitimate teammate must not auto-trust the injected recipient.
+    assert_success(
+        fixture.run_gitveil(&["recipient", "add", teammate.as_str()]),
+        "recipient add with injected manifest entry",
+    );
+
+    // First seal on the predeclared file must still fail closed on untrusted policy.
+    write(
+        &fixture,
+        "pending.env",
+        "SECRET=must-not-encrypt-to-injected\n",
+    );
+    let sealed = fixture.run_gitveil(&["seal", "pending.env"]);
+    assert_eq!(
+        sealed.status.code(),
+        Some(1),
+        "first seal must refuse untrusted policy carrying an injected recipient"
+    );
+    assert!(
+        String::from_utf8_lossy(&sealed.stderr).contains("not locally trusted"),
+        "stderr must direct to policy trust: {}",
+        String::from_utf8_lossy(&sealed.stderr)
+    );
+    assert!(
+        !fixture.root().join("pending.env.gitveil").exists(),
+        "ciphertext must not be created for an untrusted policy"
+    );
+}

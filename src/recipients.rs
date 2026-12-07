@@ -253,6 +253,9 @@ fn authorize(
         convergences.push((file, file_plan));
     }
 
+    let trust_store = crate::trust::PolicyTrustStore::new(repository.runtime_path().to_path_buf());
+    let prior_policy_approved = trust_store.is_approved(policy)?;
+
     let engine = ConvergenceEngine {
         current,
         root: &root,
@@ -269,11 +272,20 @@ fn authorize(
                 "gitveil recipient",
             )
         })?;
-    if !matches!(manifest_disposition, ManifestDisposition::Withheld)
+    let all_converged = reports.iter().all(|report| {
+        matches!(
+            &report.result,
+            Ok(convergence)
+                if convergence.pending_additions.is_empty()
+                    && convergence.pending_removals.is_empty()
+        )
+    });
+    if prior_policy_approved
+        && all_converged
+        && !matches!(manifest_disposition, ManifestDisposition::Withheld)
         && let Some(updated_policy) = candidate.recipient_policy(&policy_name)
     {
-        crate::trust::PolicyTrustStore::new(repository.runtime_path().to_path_buf())
-            .approve(updated_policy)?;
+        trust_store.approve(updated_policy)?;
     }
 
     Ok(AuthorizationOutcome {
