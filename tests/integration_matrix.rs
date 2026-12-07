@@ -612,6 +612,14 @@ fn workspace_guards_enforce_gitignore_protection_and_local_policy_trust() {
     fs::write(repo.alice.join(".gitignore"), "/secret.env\n/extra.env\n").expect("gitignore");
     fs::write(repo.alice.join("extra.env"), "K=v\n").expect("extra.env");
 
+    let doctor_untrusted = repo.gv(&repo.alice, &["doctor"]);
+    assert_eq!(doctor_untrusted.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&doctor_untrusted.stdout).contains("policy trust"),
+        "doctor stdout: {}",
+        String::from_utf8_lossy(&doctor_untrusted.stdout)
+    );
+
     let blocked = repo.gv(&repo.alice, &["seal", "extra.env"]);
     assert_eq!(blocked.status.code(), Some(1));
     assert!(

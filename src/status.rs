@@ -225,7 +225,7 @@ fn status_entry(
     let plaintext = workspace.read(path)?;
     let ciphertext = workspace.read(&cipher_path)?;
     let index_conflict = if unmerged.contains(&cipher_path) {
-        workspace.index_conflict_state(&cipher_path)?
+        Some(workspace.index_conflict_stages(&cipher_path)?)
     } else {
         None
     };

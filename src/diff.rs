@@ -2,8 +2,7 @@
 //! decrypted ciphertext. Never prints secret values or decrypted comments.
 
 use crate::crypto;
-use crate::envelope::{CiphertextEnvelope, ciphertext_has_conflict_markers};
-use crate::error::{ErrorCategory, GitveilError, Result};
+use crate::error::{GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::semantic::{self, Change};
@@ -48,27 +47,16 @@ fn diff_entry(
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<DiffOutcome> {
     let path = entry.path();
-    let cipher_path = entry.ciphertext_path();
-    let (plaintext, ciphertext) = match (workspace.read(path)?, workspace.read(&cipher_path)?) {
-        (Some(plaintext), Some(ciphertext)) => (plaintext, ciphertext),
-        (None, Some(_)) => return Ok(DiffOutcome::PlaintextMissing),
-        (_, None) => return Ok(DiffOutcome::CiphertextMissing),
+    let Some(plaintext) = workspace.read(path)? else {
+        return Ok(if workspace.read(&entry.ciphertext_path())?.is_some() {
+            DiffOutcome::PlaintextMissing
+        } else {
+            DiffOutcome::CiphertextMissing
+        });
     };
-    if ciphertext_has_conflict_markers(&ciphertext) {
-        return Err(GitveilError::new(
-            ErrorCategory::Conflict,
-            format!("{cipher_path} contains merge conflict markers; run gitveil resolve first"),
-        ));
-    }
-    let envelope = CiphertextEnvelope::parse_any(&ciphertext)
-        .map_err(|error| GitveilError::ciphertext(&cipher_path, &error.to_string()))?;
-    if envelope.format() != entry.format() {
-        return Err(GitveilError::configuration(format!(
-            "{cipher_path} carries format {} but the manifest declares {}",
-            envelope.format(),
-            entry.format()
-        )));
-    }
+    let Some((ciphertext, _)) = workspace.read_ciphertext_envelope(entry)? else {
+        return Ok(DiffOutcome::CiphertextMissing);
+    };
     let remote = crypto::decrypt_source(identities, &ciphertext, entry.format())?;
     let local = parse(entry.format(), &plaintext)
         .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?;

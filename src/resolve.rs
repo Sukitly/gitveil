@@ -8,7 +8,7 @@ use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy};
 use crate::source::{Layout, LineEnding, Node, NodePath, SourceDocument, SourceError, parse};
-use crate::workspace::Workspace;
+use crate::workspace::{PlaintextProtection, Workspace};
 
 mod plan;
 
@@ -42,6 +42,8 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
     let repository = workspace.require_repository()?;
     let entries = workspace.entries(paths, None)?;
     let _lock = workspace.lock()?;
+    let managed_paths: Vec<ManagedPath> = entries.iter().map(|e| e.path().clone()).collect();
+    let protection = workspace.probe_plaintext_protection(&managed_paths)?;
     let identities = workspace.identities()?;
     let mut reports = Vec::new();
     for entry in entries {
@@ -56,6 +58,7 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
             path: entry.path().clone(),
             result: resolve_entry(
                 workspace,
+                &protection,
                 &identities,
                 &entry,
                 base.as_deref(),
@@ -75,6 +78,7 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
 
 fn resolve_entry(
     workspace: &Workspace,
+    protection: &PlaintextProtection,
     identities: &[age::pq::Identity],
     entry: &ResolvedManifestEntry<'_>,
     base: Option<&[u8]>,
@@ -83,7 +87,7 @@ fn resolve_entry(
 ) -> Result<ResolveOutcome> {
     let path = entry.path();
     let cipher_path = entry.ciphertext_path();
-    workspace.ensure_plaintext_protected(path)?;
+    protection.ensure(path)?;
 
     let base_document = match base {
         Some(bytes) => decrypt_stage(identities, bytes, entry, "base")?,
@@ -159,7 +163,7 @@ fn resolve_entry(
             }
             workspace.write_ciphertext(&cipher_path, &ciphertext)?;
             workspace.write_plaintext(path, &plaintext)?;
-            workspace.record_baseline(path, &canonical, &envelope, &ciphertext)?;
+            workspace.record_baseline(path, &canonical, &ciphertext)?;
             let recipient_drift = !entry
                 .recipient_policy()
                 .diff(envelope.age_recipients())
@@ -175,13 +179,7 @@ fn resolve_entry(
         } => {
             workspace.write_ciphertext(&cipher_path, ours)?;
             workspace.write_plaintext(path, document.as_slice())?;
-            workspace.record_conflict_baseline(
-                path,
-                &ours_document,
-                &ours_envelope,
-                ours,
-                theirs,
-            )?;
+            workspace.record_conflict_baseline(path, &ours_document, ours, theirs)?;
             Ok(ResolveOutcome::ConflictWritten(node))
         }
     }

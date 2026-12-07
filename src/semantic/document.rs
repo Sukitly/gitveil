@@ -5,22 +5,13 @@
 //! merging (YAML/TOML/JSON templates and dotenv header/per-key/trailing layout).
 
 use crate::config::SourceFormat;
-use crate::semantic::merge::merge_partial;
-use crate::source::{Layout, Node, NodePath, SourceDocument};
+use crate::semantic::merge::{PartialMerge, merge_partial};
+use crate::source::{Layout, LayoutMerge, Node, NodePath, SourceDocument};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocumentConflict {
     Path(NodePath),
     Layout,
-}
-
-impl DocumentConflict {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Path(path) => path.to_string(),
-            Self::Layout => "<layout>".to_owned(),
-        }
-    }
 }
 
 pub struct DocumentMerge {
@@ -33,12 +24,6 @@ pub struct DocumentMerge {
 impl DocumentMerge {
     pub fn is_clean(&self) -> bool {
         self.conflicts.is_empty()
-    }
-
-    pub fn has_layout_conflict(&self) -> bool {
-        self.conflicts
-            .iter()
-            .any(|conflict| matches!(conflict, DocumentConflict::Layout))
     }
 }
 
@@ -67,14 +52,9 @@ pub fn merge_documents(
 
     if format == SourceFormat::Dotenv {
         reconcile_dotenv_key_units(
-            base,
-            ours,
-            theirs,
-            &mut partial.ours_merged,
-            &mut partial.theirs_merged,
-            &mut layout_merge.ours_layout,
-            &mut layout_merge.theirs_layout,
-            &layout_merge.dotenv_key_conflicts,
+            (base, ours, theirs),
+            &mut partial,
+            &mut layout_merge,
             &mut conflicts,
         );
     }
@@ -106,18 +86,13 @@ pub fn merge_documents(
 /// - Whenever a key conflicts (on value, layout, or cross-side value/layout),
 ///   `ours_merged` keeps both `ours`'s value and `ours`'s layout for that key,
 ///   and `theirs_merged` keeps both `theirs`'s value and `theirs`'s layout.
-#[allow(clippy::too_many_arguments)]
 fn reconcile_dotenv_key_units(
-    base: &SourceDocument,
-    ours: &SourceDocument,
-    theirs: &SourceDocument,
-    ours_merged_root: &mut Node,
-    theirs_merged_root: &mut Node,
-    ours_merged_layout: &mut Layout,
-    theirs_merged_layout: &mut Layout,
-    dotenv_key_conflicts: &[String],
+    docs: (&SourceDocument, &SourceDocument, &SourceDocument),
+    partial: &mut PartialMerge,
+    layout_merge: &mut LayoutMerge,
     conflicts: &mut Vec<DocumentConflict>,
 ) {
+    let (base, ours, theirs) = docs;
     let mut keys = Vec::new();
     for doc in [ours, theirs, base] {
         if let Some(doc_keys) = doc.root().mapping_keys() {
@@ -136,7 +111,10 @@ fn reconcile_dotenv_key_units(
         let data_conflict = conflicts
             .iter()
             .any(|conflict| matches!(conflict, DocumentConflict::Path(path) if path == &key_path));
-        let layout_conflict = dotenv_key_conflicts.iter().any(|item| item == key);
+        let layout_conflict = layout_merge
+            .dotenv_key_conflicts
+            .iter()
+            .any(|item| item == key);
 
         let base_val = base.root().get(key);
         let our_val = ours.root().get(key);
@@ -160,17 +138,22 @@ fn reconcile_dotenv_key_units(
             if !data_conflict {
                 conflicts.push(DocumentConflict::Path(key_path));
             }
-            restored_ours_keys |= set_mapping_key(ours_merged_root, key, our_val.cloned());
-            restored_theirs_keys |= set_mapping_key(theirs_merged_root, key, their_val.cloned());
-            ours_merged_layout.set_dotenv_entry(key, our_entry.cloned());
-            theirs_merged_layout.set_dotenv_entry(key, their_entry.cloned());
+            restored_ours_keys |= set_mapping_key(&mut partial.ours_merged, key, our_val.cloned());
+            restored_theirs_keys |=
+                set_mapping_key(&mut partial.theirs_merged, key, their_val.cloned());
+            layout_merge
+                .ours_layout
+                .set_dotenv_entry(key, our_entry.cloned());
+            layout_merge
+                .theirs_layout
+                .set_dotenv_entry(key, their_entry.cloned());
         }
     }
     if restored_ours_keys {
-        reorder_mapping(ours_merged_root, &keys);
+        reorder_mapping(&mut partial.ours_merged, &keys);
     }
     if restored_theirs_keys {
-        reorder_mapping(theirs_merged_root, &keys);
+        reorder_mapping(&mut partial.theirs_merged, &keys);
     }
 }
 

@@ -8,14 +8,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tempfile::Builder;
 
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::recipient::AgeRecipientPolicy;
+use crate::runtime::write_private_atomic;
 
 const TRUST_VERSION: u32 = 1;
 const TRUST_FILE_NAME: &str = "trust.json";
@@ -110,35 +109,11 @@ impl PolicyTrustStore {
     }
 
     fn save(&self, record: &TrustRecord) -> Result<()> {
-        fs::create_dir_all(&self.root).map_err(|error| {
-            GitveilError::io("create runtime directory", Some(self.root.clone()), &error)
-        })?;
-        set_owner_only_dir(&self.root)?;
         let bytes = serde_json::to_vec_pretty(record).map_err(|_| {
             GitveilError::new(ErrorCategory::Integrity, "could not serialize policy trust")
         })?;
-        let mut temp = Builder::new()
-            .prefix("trust-")
-            .tempfile_in(&self.root)
-            .map_err(|error| {
-                GitveilError::io("create policy trust temp", Some(self.root.clone()), &error)
-            })?;
-        set_owner_only_file(temp.path())?;
-        temp.as_file_mut()
-            .write_all(&bytes)
-            .and_then(|()| temp.as_file_mut().sync_all())
-            .map_err(|error| {
-                GitveilError::io(
-                    "write policy trust",
-                    Some(temp.path().to_path_buf()),
-                    &error,
-                )
-            })?;
         let target = self.path();
-        temp.persist(&target).map_err(|error| {
-            GitveilError::io("persist policy trust", Some(target), &error.error)
-        })?;
-        Ok(())
+        write_private_atomic(&self.root, &target, "trust-", &bytes)
     }
 }
 
@@ -150,34 +125,4 @@ fn sorted_recipients(policy: &AgeRecipientPolicy) -> Vec<String> {
         .collect();
     recipients.sort();
     recipients
-}
-
-#[cfg(unix)]
-fn set_owner_only_dir(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
-        GitveilError::io("set runtime permissions", Some(path.to_path_buf()), &error)
-    })
-}
-
-#[cfg(unix)]
-fn set_owner_only_file(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-        GitveilError::io(
-            "set trust file permissions",
-            Some(path.to_path_buf()),
-            &error,
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn set_owner_only_dir(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_owner_only_file(_path: &Path) -> Result<()> {
-    Ok(())
 }

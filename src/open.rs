@@ -1,12 +1,11 @@
 //! `gitveil open`: ciphertext -> plaintext with unified three-way merging.
 
 use crate::crypto;
-use crate::envelope::{CiphertextEnvelope, ciphertext_has_conflict_markers};
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::source::{SourceError, parse};
-use crate::workspace::Workspace;
+use crate::workspace::{PlaintextProtection, Workspace};
 
 mod plan;
 
@@ -38,45 +37,33 @@ pub(crate) fn open(
 ) -> Result<Vec<OpenReport>> {
     let entries = workspace.entries(paths, profile)?;
     let _lock = workspace.lock()?;
+    let managed_paths: Vec<ManagedPath> = entries.iter().map(|e| e.path().clone()).collect();
+    let protection = workspace.probe_plaintext_protection(&managed_paths)?;
     let identities = workspace.identities();
     Ok(entries
         .into_iter()
         .map(|entry| OpenReport {
             path: entry.path().clone(),
-            result: open_entry(workspace, identities.as_deref(), &entry),
+            result: open_entry(workspace, &protection, identities.as_deref(), &entry),
         })
         .collect())
 }
 
 fn open_entry(
     workspace: &Workspace,
+    protection: &PlaintextProtection,
     identities: std::result::Result<&[age::pq::Identity], &GitveilError>,
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<OpenOutcome> {
     let path = entry.path();
     let cipher_path = entry.ciphertext_path();
-    workspace.ensure_plaintext_protected(path)?;
+    protection.ensure(path)?;
 
-    let ciphertext = workspace.read(&cipher_path)?.ok_or_else(|| {
+    let (ciphertext, _) = workspace.read_ciphertext_envelope(entry)?.ok_or_else(|| {
         GitveilError::configuration(format!(
             "ciphertext {cipher_path} is missing; run gitveil seal first"
         ))
     })?;
-    if ciphertext_has_conflict_markers(&ciphertext) {
-        return Err(GitveilError::new(
-            ErrorCategory::Conflict,
-            format!("{cipher_path} contains merge conflict markers; run gitveil resolve first"),
-        ));
-    }
-    let envelope = CiphertextEnvelope::parse_any(&ciphertext)
-        .map_err(|error| GitveilError::ciphertext(&cipher_path, &error.to_string()))?;
-    if envelope.format() != entry.format() {
-        return Err(GitveilError::configuration(format!(
-            "{cipher_path} carries format {} but the manifest declares {}",
-            envelope.format(),
-            entry.format()
-        )));
-    }
 
     let identities =
         identities.map_err(|error| GitveilError::new(error.category(), error.to_string()))?;
@@ -119,7 +106,7 @@ fn open_entry(
     // unsealed local edits (including kept conflicts) remain visible as local
     // changes ready for `gitveil seal` and future `open` merges against this
     // remote revision.
-    workspace.record_baseline(path, &remote, &envelope, &ciphertext)?;
+    workspace.record_baseline(path, &remote, &ciphertext)?;
 
     if !plan.conflicts.is_empty() {
         return Ok(OpenOutcome::Conflicts(plan.conflicts));

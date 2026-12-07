@@ -135,6 +135,48 @@ impl Drop for RuntimeFile {
     }
 }
 
+/// Atomically persists a private owner-only file (`0o600`) inside an
+/// owner-only directory (`0o700`), syncing both the file and parent directory.
+pub(crate) fn write_private_atomic(
+    directory: &Path,
+    target: &Path,
+    prefix: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    fs::create_dir_all(directory).map_err(|error| {
+        GitveilError::io(
+            "create runtime directory",
+            Some(directory.to_path_buf()),
+            &error,
+        )
+    })?;
+    set_owner_only_directory(directory)?;
+    let mut temp = Builder::new()
+        .prefix(prefix)
+        .tempfile_in(directory)
+        .map_err(|error| {
+            GitveilError::io("create runtime file", Some(directory.to_path_buf()), &error)
+        })?;
+    set_owner_only_file(temp.path())?;
+    temp.as_file_mut()
+        .write_all(bytes)
+        .and_then(|()| temp.as_file_mut().sync_all())
+        .map_err(|error| {
+            GitveilError::io("write runtime file", Some(target.to_path_buf()), &error)
+        })?;
+    temp.persist(target).map_err(|error| {
+        GitveilError::io(
+            "persist runtime file",
+            Some(target.to_path_buf()),
+            &error.error,
+        )
+    })?;
+    if let Ok(dir) = File::open(directory) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn set_owner_only_directory(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;

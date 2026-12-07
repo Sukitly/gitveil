@@ -2,7 +2,7 @@
 //!
 //! The manifest lives at the workspace root, is tracked by Git as an ordinary
 //! file, and declares every managed plaintext path, source format, profile,
-//! and named age recipient policy. Gitveil does not read repository SOPS configuration.
+//! and named post-quantum age recipient policy.
 //!
 
 use indexmap::IndexMap;

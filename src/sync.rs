@@ -232,7 +232,7 @@ mod tests {
     }
 
     fn record(base: &SourceDocument) -> BaselineRecord {
-        BaselineRecord::capture(base, &CipherSummary::empty_for_tests(), [7; 32])
+        BaselineRecord::capture_for_tests(base, [7; 32])
     }
 
     #[test]

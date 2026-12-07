@@ -162,90 +162,11 @@ fn merge_partial_at(
 }
 
 pub fn merge(base: &Node, ours: &Node, theirs: &Node) -> MergeResult {
-    let mut conflicts = Vec::new();
-    let merged = merge_at(
-        &NodePath::root(),
-        Some(base),
-        Some(ours),
-        Some(theirs),
-        &mut conflicts,
-    );
-    if conflicts.is_empty() {
-        match merged {
-            Some(node) => MergeResult::Merged(node),
-            None => MergeResult::Merged(Node::Mapping(IndexMap::new())),
-        }
+    let partial = merge_partial(base, ours, theirs);
+    if partial.conflicts.is_empty() {
+        MergeResult::Merged(partial.ours_merged)
     } else {
-        MergeResult::Conflict(conflicts)
-    }
-}
-
-fn merge_at(
-    path: &NodePath,
-    base: Option<&Node>,
-    ours: Option<&Node>,
-    theirs: Option<&Node>,
-    conflicts: &mut Vec<Conflict>,
-) -> Option<Node> {
-    if ours == theirs {
-        return ours.cloned();
-    }
-    if ours == base {
-        return theirs.cloned();
-    }
-    if theirs == base {
-        return ours.cloned();
-    }
-
-    match (base, ours, theirs) {
-        (
-            Some(Node::Mapping(base_values)),
-            Some(Node::Mapping(our_values)),
-            Some(Node::Mapping(their_values)),
-        ) => {
-            let (order, order_conflict) = merged_order(base_values, our_values, their_values);
-            if order_conflict {
-                conflicts.push(Conflict { path: path.clone() });
-            }
-            let mut merged = IndexMap::new();
-            for key in order {
-                if let Some(value) = merge_at(
-                    &path.child_key(&key),
-                    base_values.get(&key),
-                    our_values.get(&key),
-                    their_values.get(&key),
-                    conflicts,
-                ) {
-                    merged.insert(key, value);
-                }
-            }
-            Some(Node::Mapping(merged))
-        }
-        (
-            Some(Node::Tagged {
-                tag: base_tag,
-                value: base,
-            }),
-            Some(Node::Tagged {
-                tag: our_tag,
-                value: ours,
-            }),
-            Some(Node::Tagged {
-                tag: their_tag,
-                value: theirs,
-            }),
-        ) if base_tag == our_tag && base_tag == their_tag => {
-            merge_at(path, Some(base), Some(ours), Some(theirs), conflicts).map(|value| {
-                Node::Tagged {
-                    tag: base_tag.clone(),
-                    value: Box::new(value),
-                }
-            })
-        }
-        _ => {
-            conflicts.push(Conflict { path: path.clone() });
-            ours.cloned()
-        }
+        MergeResult::Conflict(partial.conflicts)
     }
 }
 

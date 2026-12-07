@@ -13,7 +13,7 @@ mod plan;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
+use crate::baseline::{BaselineRecord, BaselineStore};
 use crate::crypto;
 use crate::envelope::CiphertextEnvelope;
 use crate::error::{ErrorCategory, GitveilError, Result};
@@ -526,14 +526,8 @@ impl ConvergenceEngine<'_> {
             }
         };
         write_ciphertext_file(self.root, &cipher_path, &converged)?;
-        let envelope = CiphertextEnvelope::parse(&converged, resolved.format())
-            .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
-        let record = BaselineRecord::capture_with_envelope(
-            document,
-            &CipherSummary::from_envelope(&envelope),
-            BaselineStore::fresh_salt(),
-            &converged,
-        );
+        let record = BaselineRecord::capture(document, &converged, BaselineStore::fresh_salt())
+            .map_err(|error| GitveilError::new(ErrorCategory::Integrity, error.to_string()))?;
         self.store.save(path, &record)?;
         Ok(outcome)
     }

@@ -2,14 +2,14 @@
 
 use crate::baseline::CipherSummary;
 use crate::crypto;
-use crate::envelope::{CiphertextEnvelope, ciphertext_has_conflict_markers};
+use crate::envelope::CiphertextEnvelope;
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::recipient::RecipientSetDiff;
 use crate::source::{SourceDocument, parse};
 use crate::sync::{CiphertextState, PairSnapshot, PairSyncState, PlaintextState, classify_pair};
-use crate::workspace::{Workspace, sha256_hex};
+use crate::workspace::{PlaintextProtection, Workspace, sha256_hex};
 
 mod plan;
 
@@ -35,24 +35,27 @@ pub(crate) fn seal(
 ) -> Result<Vec<SealReport>> {
     let entries = workspace.entries(paths, profile)?;
     let _lock = workspace.lock()?;
+    let managed_paths: Vec<ManagedPath> = entries.iter().map(|e| e.path().clone()).collect();
+    let protection = workspace.probe_plaintext_protection(&managed_paths)?;
     let identities = workspace.identities();
     Ok(entries
         .into_iter()
         .map(|entry| SealReport {
             path: entry.path().clone(),
-            result: seal_entry(workspace, identities.as_deref(), &entry),
+            result: seal_entry(workspace, &protection, identities.as_deref(), &entry),
         })
         .collect())
 }
 
 fn seal_entry(
     workspace: &Workspace,
+    protection: &PlaintextProtection,
     identities: std::result::Result<&[age::pq::Identity], &GitveilError>,
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<SealOutcome> {
     let path = entry.path();
     let cipher_path = entry.ciphertext_path();
-    workspace.ensure_plaintext_protected(path)?;
+    protection.ensure(path)?;
 
     let plaintext = workspace.read(path)?.ok_or_else(|| {
         GitveilError::configuration(format!(
@@ -69,35 +72,12 @@ fn seal_entry(
     let desired = parse(entry.format(), &plaintext)
         .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?;
 
-    let existing_bytes = workspace.read(&cipher_path)?;
-    if let Some(bytes) = &existing_bytes
-        && ciphertext_has_conflict_markers(bytes)
-    {
-        return Err(GitveilError::new(
-            ErrorCategory::Conflict,
-            format!("{cipher_path} contains merge conflict markers; run gitveil resolve first"),
-        ));
-    }
-    let existing_envelope = existing_bytes
-        .as_deref()
-        .map(|bytes| {
-            let envelope = CiphertextEnvelope::parse_any(bytes)
-                .map_err(|error| GitveilError::ciphertext(&cipher_path, &error.to_string()))?;
-            if envelope.format() != entry.format() {
-                return Err(GitveilError::configuration(format!(
-                    "{cipher_path} carries format {} but the manifest declares {}",
-                    envelope.format(),
-                    entry.format()
-                )));
-            }
-            Ok(envelope)
-        })
-        .transpose()?;
+    let existing = workspace.read_ciphertext_envelope(entry)?;
 
     // Seal is a data command and never changes authorization: any recipient
     // drift fails closed keyless before decryption. On a first seal, require
     // both sibling ciphertext alignment and explicit local policy trust.
-    if let Some(envelope) = &existing_envelope {
+    if let Some((_, envelope)) = &existing {
         let drift = entry.recipient_policy().diff(envelope.age_recipients());
         if !drift.is_empty() {
             return Err(recipient_drift_error(&cipher_path, entry, drift));
@@ -112,14 +92,14 @@ fn seal_entry(
 
     // Decrypt existing ciphertext when present; seal never blindly rebuilds
     // ciphertext it cannot read.
-    let remote_doc = existing_bytes
-        .as_deref()
-        .map(|bytes| crypto::decrypt_source(identities, bytes, entry.format()))
+    let remote_doc = existing
+        .as_ref()
+        .map(|(bytes, _)| crypto::decrypt_source(identities, bytes, entry.format()))
         .transpose()?;
 
     // Enforce the unified synchronization state machine so seal cannot silently
     // overwrite un-opened remote ciphertext updates.
-    if let (Some(bytes), Some(envelope)) = (existing_bytes.as_deref(), existing_envelope.as_ref()) {
+    if let Some((bytes, envelope)) = &existing {
         ensure_sync_ready(
             workspace,
             entry,
@@ -135,23 +115,17 @@ fn seal_entry(
     let ciphertext = match action {
         SealAction::EncryptNew => crypto::encrypt_new(&desired, entry.recipient_policy())?,
         SealAction::PreserveBaseline => {
-            let bytes = existing_bytes.as_deref().ok_or_else(|| {
+            let (bytes, _) = existing.as_ref().ok_or_else(|| {
                 GitveilError::new(
                     ErrorCategory::Integrity,
                     "seal plan disagrees with baseline presence",
                 )
             })?;
-            let envelope = existing_envelope.as_ref().ok_or_else(|| {
-                GitveilError::new(
-                    ErrorCategory::Integrity,
-                    "seal plan disagrees with baseline envelope",
-                )
-            })?;
-            workspace.record_baseline(path, &desired, envelope, bytes)?;
+            workspace.record_baseline(path, &desired, bytes)?;
             return Ok(SealOutcome::Unchanged);
         }
         SealAction::EditExisting => {
-            let bytes = existing_bytes.as_deref().ok_or_else(|| {
+            let (bytes, _) = existing.as_ref().ok_or_else(|| {
                 GitveilError::new(
                     ErrorCategory::Integrity,
                     "seal plan disagrees with baseline presence",
@@ -161,9 +135,9 @@ fn seal_entry(
         }
     };
 
-    let final_envelope = verify_result(identities, &ciphertext, &desired, entry)?;
+    verify_result(identities, &ciphertext, &desired, entry)?;
     workspace.write_ciphertext(&cipher_path, &ciphertext)?;
-    workspace.record_baseline(path, &desired, &final_envelope, &ciphertext)?;
+    workspace.record_baseline(path, &desired, &ciphertext)?;
     Ok(SealOutcome::Sealed)
 }
 
@@ -292,7 +266,7 @@ fn verify_result(
     ciphertext: &[u8],
     desired: &SourceDocument,
     entry: &ResolvedManifestEntry<'_>,
-) -> Result<CiphertextEnvelope> {
+) -> Result<()> {
     let envelope = CiphertextEnvelope::parse(ciphertext, entry.format())
         .map_err(|error| GitveilError::ciphertext(entry.path(), &error.to_string()))?;
     verify_recipient_policy(&envelope, entry)?;
@@ -315,7 +289,7 @@ fn verify_result(
             ),
         )
     })?;
-    Ok(envelope)
+    Ok(())
 }
 
 fn verify_recipient_policy(

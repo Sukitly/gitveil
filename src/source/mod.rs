@@ -5,6 +5,7 @@ mod strict;
 mod toml;
 mod yaml;
 
+pub(crate) use document::LayoutMerge;
 pub use document::{
     DotenvLayout, FormatLayout, JsonIndent, Layout, Leaf, LineEnding, Node, NodePath, PathSegment,
     Placeholder, QuoteStyle, Scalar, SourceDocument, SourceError, Template,
