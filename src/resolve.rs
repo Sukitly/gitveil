@@ -8,7 +8,6 @@ use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy};
-use crate::seal::decrypt_source;
 use crate::source::{Layout, LineEnding, Node, NodePath, SourceDocument};
 use crate::workspace::Workspace;
 
@@ -144,7 +143,7 @@ fn resolve_entry(
             let envelope = CiphertextEnvelope::parse(&ciphertext, entry.format())
                 .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
             verify_recipients_exact(&envelope, &target, path)?;
-            let verified = decrypt_source(identities, &ciphertext, entry)?;
+            let verified = crypto::decrypt_source(identities, &ciphertext, entry.format())?;
             if !verified.semantic_eq(&merged) {
                 return Err(GitveilError::new(
                     ErrorCategory::Integrity,
@@ -218,7 +217,7 @@ fn decrypt_stage(
             &format!("invalid {stage} ciphertext: {error}"),
         )
     })?;
-    decrypt_source(identities, ciphertext, entry)
+    crypto::decrypt_source(identities, ciphertext, entry.format())
 }
 
 fn empty_document(entry: &ResolvedManifestEntry<'_>) -> SourceDocument {

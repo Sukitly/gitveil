@@ -415,6 +415,16 @@ pub(crate) fn is_valid_leaf_token(token: &str) -> bool {
     decode_leaf_token(token).is_ok()
 }
 
+/// Detects Git merge conflict markers in a ciphertext file.
+pub(crate) fn ciphertext_has_conflict_markers(input: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(input) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>")
+    })
+}
+
 fn tagged_bytes(tag: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + payload.len());
     out.push(tag);

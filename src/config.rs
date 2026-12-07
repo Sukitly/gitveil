@@ -3,6 +3,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::path::ManagedPath;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceFormat {
@@ -19,6 +21,26 @@ impl SourceFormat {
             Self::Json => "json",
             Self::Yaml => "yaml",
             Self::Toml => "toml",
+        }
+    }
+
+    /// Infers a source format from a managed filename when unambiguous.
+    pub fn infer_from_path(path: &ManagedPath) -> Option<Self> {
+        let name = path.as_str().rsplit('/').next()?;
+        if name.eq_ignore_ascii_case(".env") || name.starts_with(".env.") {
+            return Some(Self::Dotenv);
+        }
+        let extension = std::path::Path::new(name).extension()?.to_str()?;
+        if extension.eq_ignore_ascii_case("env") {
+            Some(Self::Dotenv)
+        } else if extension.eq_ignore_ascii_case("json") {
+            Some(Self::Json)
+        } else if extension.eq_ignore_ascii_case("yaml") || extension.eq_ignore_ascii_case("yml") {
+            Some(Self::Yaml)
+        } else if extension.eq_ignore_ascii_case("toml") {
+            Some(Self::Toml)
+        } else {
+            None
         }
     }
 }

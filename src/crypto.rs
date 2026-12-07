@@ -133,6 +133,16 @@ pub fn decrypt(
     Ok((document, dek, envelope))
 }
 
+/// Convenience wrapper decrypting ciphertext into its `SourceDocument`.
+pub(crate) fn decrypt_source(
+    identities: &[age::pq::Identity],
+    ciphertext: &[u8],
+    format: SourceFormat,
+) -> Result<SourceDocument> {
+    let (document, _, _) = decrypt(ciphertext, format, identities)?;
+    Ok(document)
+}
+
 /// Incrementally updates an existing ciphertext envelope to match `desired`,
 /// reusing the existing data key and preserving every unchanged leaf and layout
 /// token byte-for-byte.

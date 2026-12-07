@@ -10,7 +10,7 @@ fn binary() -> std::path::PathBuf {
 }
 
 #[test]
-fn help_lists_exactly_the_nine_public_commands() {
+fn help_lists_all_thirteen_public_commands() {
     let output = command_output(Command::new(binary()).arg("--help"));
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8(output.stdout).expect("help UTF-8");
@@ -18,10 +18,14 @@ fn help_lists_exactly_the_nine_public_commands() {
         "identity",
         "init",
         "add",
+        "remove",
+        "policy",
         "recipient",
         "open",
         "seal",
+        "diff",
         "status",
+        "doctor",
         "verify",
         "resolve",
     ] {
@@ -37,7 +41,6 @@ fn help_lists_exactly_the_nine_public_commands() {
         "diff-driver",
         "merge-driver",
         "sops-editor",
-        "doctor",
     ] {
         assert!(
             !help
@@ -76,14 +79,12 @@ fn recipient_help_names_the_explicit_authorization_surface() {
     let output = command_output(Command::new(binary()).args(["recipient", "--help"]));
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8(output.stdout).expect("recipient help UTF-8");
-    assert!(
-        help.lines()
-            .any(|line| line.trim_start().starts_with("add"))
-    );
-    assert!(
-        help.lines()
-            .any(|line| line.trim_start().starts_with("remove"))
-    );
+    for subcommand in ["add", "remove", "rotate"] {
+        assert!(
+            help.lines()
+                .any(|line| line.trim_start().starts_with(subcommand))
+        );
+    }
 
     for (subcommand, expected_value) in [("add", "AGE_PQ_RECIPIENT"), ("remove", "RECIPIENT_OR_FP")]
     {
@@ -96,10 +97,8 @@ fn recipient_help_names_the_explicit_authorization_surface() {
         assert!(!help.contains("--recipient"), "{subcommand} help: {help}");
     }
 
-    for subcommand in ["add", "remove"] {
-        let output = command_output(Command::new(binary()).args(["recipient", subcommand]));
-        assert_eq!(output.status.code(), Some(2), "{subcommand} without value");
-    }
+    let remove_without_value = command_output(Command::new(binary()).args(["recipient", "remove"]));
+    assert_eq!(remove_without_value.status.code(), Some(2));
 }
 
 #[test]
@@ -137,13 +136,11 @@ fn usage_errors_exit_two() {
     assert_eq!(missing.status.code(), Some(2));
     let identity_without_operation = command_output(Command::new(binary()).arg("identity"));
     assert_eq!(identity_without_operation.status.code(), Some(2));
-    let init_without_recipient = command_output(Command::new(binary()).arg("init"));
-    assert_eq!(init_without_recipient.status.code(), Some(2));
-    let add_without_format = command_output(Command::new(binary()).args(["add", ".env"]));
-    assert_eq!(add_without_format.status.code(), Some(2));
     let add_without_path =
         command_output(Command::new(binary()).args(["add", "--format", "dotenv"]));
     assert_eq!(add_without_path.status.code(), Some(2));
+    let remove_without_path = command_output(Command::new(binary()).arg("remove"));
+    assert_eq!(remove_without_path.status.code(), Some(2));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::baseline::{BaselineDiff, BaselineRecord, CipherSummary};
-use crate::envelope::CiphertextEnvelope;
+use crate::envelope::{CiphertextEnvelope, ciphertext_has_conflict_markers};
 use crate::error::Result;
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
@@ -202,8 +202,7 @@ fn status_entry(
         (Some(_), None) => return Ok(not_applicable(PairDataStatus::CiphertextMissing)),
         (plaintext, Some(ciphertext)) => (plaintext, ciphertext),
     };
-    if crate::seal::ciphertext_has_conflict_markers(&ciphertext) || unmerged.contains(&cipher_path)
-    {
+    if ciphertext_has_conflict_markers(&ciphertext) || unmerged.contains(&cipher_path) {
         return Ok(not_applicable(PairDataStatus::Conflicted));
     }
     let envelope = match CiphertextEnvelope::parse(&ciphertext, entry.format()) {
