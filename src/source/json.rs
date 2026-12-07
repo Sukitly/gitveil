@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::io;
 
 use serde::Serialize;
@@ -7,14 +6,14 @@ use serde_json::ser::{CompactFormatter, Formatter, PrettyFormatter, Serializer};
 
 use super::strict::NodeSeed;
 use super::{
-    JsonIndent, Layout, LineEnding, Node, NodePath, Placeholder, RawScalar, Scalar, SourceDocument,
+    JsonIndent, Layout, LineEnding, Node, NodePath, Placeholder, Scalar, SourceDocument,
     SourceError, Template,
 };
 use crate::config::SourceFormat;
 
 pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
     let mut deserializer = serde_json::Deserializer::from_str(input);
-    let root = NodeSeed::root(SourceFormat::Json)
+    let mut root = NodeSeed::root(SourceFormat::Json)
         .deserialize(&mut deserializer)
         .map_err(|error| SourceError::Parse {
             format: SourceFormat::Json,
@@ -32,24 +31,17 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
     let indent = detect_indent(input);
     layout.set_json_indent(indent);
     layout.set_json_colon_space(detect_compact_colon_space(input, indent));
-    let mut raw_scalars = BTreeMap::new();
-    if let Some((template, scalars)) = build_json_template(input, &root) {
+    if let Some(template) = build_json_template(input, &mut root) {
         layout.set_template(template);
-        raw_scalars = scalars;
     }
-    Ok(SourceDocument::with_raw_scalars(
-        SourceFormat::Json,
-        root,
-        layout,
-        raw_scalars,
-    ))
+    Ok(SourceDocument::new(SourceFormat::Json, root, layout))
 }
 
 pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError> {
     if let Some(template) = document.layout().template()
         && template_matches_structure(template, document.root())
     {
-        let output = substitute_single_pass(template, document.root(), document.raw_scalars())?;
+        let output = substitute_single_pass(template, document.root())?;
         return Ok(document.layout().line_ending().apply(&output).into_bytes());
     }
 
@@ -107,11 +99,7 @@ fn count_leaves(node: &Node, count: &mut usize) {
     }
 }
 
-fn substitute_single_pass(
-    template: &Template,
-    root: &Node,
-    raw_scalars: &BTreeMap<NodePath, RawScalar>,
-) -> Result<String, SourceError> {
+fn substitute_single_pass(template: &Template, root: &Node) -> Result<String, SourceError> {
     let body = template.body();
     let mut spans = Vec::with_capacity(template.placeholders().len());
     for placeholder in template.placeholders() {
@@ -122,13 +110,10 @@ fn substitute_single_pass(
         let Some(node) = root.at_path(placeholder.path()) else {
             return Err(SourceError::LayoutMismatch(placeholder.path().clone()));
         };
-        let Some(scalar) = node.scalar() else {
+        let Some(leaf) = node.leaf() else {
             return Err(SourceError::LayoutMismatch(placeholder.path().clone()));
         };
-        let replacement = if let Some(raw) = raw_scalars
-            .get(placeholder.path())
-            .and_then(|entry| entry.preserved_raw(scalar))
-        {
+        let replacement = if let Some(raw) = leaf.raw() {
             raw.to_owned()
         } else {
             let value = to_value(node)?;
@@ -165,10 +150,7 @@ struct JsonReplacement {
     raw_source: String,
 }
 
-fn build_json_template(
-    input: &str,
-    root: &Node,
-) -> Option<(Template, BTreeMap<NodePath, RawScalar>)> {
+fn build_json_template(input: &str, root: &mut Node) -> Option<Template> {
     let normalized = input.replace("\r\n", "\n");
     let mut scanner = JsonScanner::new(&normalized);
     let mut replacements = Vec::new();
@@ -184,22 +166,18 @@ fn build_json_template(
     }
     replacements.reverse();
     let mut placeholders = Vec::with_capacity(replacements.len());
-    let mut raw_scalars = BTreeMap::new();
     for replacement in replacements {
-        if let Some(scalar) = root.at_path(&replacement.path).and_then(Node::scalar) {
-            let default_rendered = to_value(&Node::Scalar(scalar.clone()))
+        if let Some(leaf) = root.at_path_mut(&replacement.path).and_then(Node::leaf_mut) {
+            let default_rendered = to_value(&Node::scalar_value(leaf.scalar().clone()))
                 .ok()
                 .and_then(|value| serde_json::to_string(&value).ok());
             if default_rendered.as_deref() != Some(replacement.raw_source.as_str()) {
-                raw_scalars.insert(
-                    replacement.path.clone(),
-                    RawScalar::new(replacement.raw_source, scalar.clone()),
-                );
+                leaf.set_raw(replacement.raw_source);
             }
         }
         placeholders.push(Placeholder::new(replacement.token, replacement.path));
     }
-    Some((Template::new(body, placeholders), raw_scalars))
+    Some(Template::new(body, placeholders))
 }
 
 struct JsonScanner<'a> {
@@ -490,17 +468,23 @@ fn to_value(node: &Node) -> Result<serde_json::Value, SourceError> {
             .map(to_value)
             .collect::<Result<Vec<_>, _>>()
             .map(serde_json::Value::Array),
-        Node::Scalar(Scalar::String(value)) => Ok(serde_json::Value::String(value.clone())),
-        Node::Scalar(Scalar::Integer(value) | Scalar::Float(value)) => value
-            .parse::<serde_json::Number>()
-            .map(serde_json::Value::Number)
-            .map_err(|error| SourceError::Generate {
+        Node::Scalar(leaf) => match leaf.scalar() {
+            Scalar::String(value) => Ok(serde_json::Value::String(value.clone())),
+            Scalar::Integer(value) | Scalar::Float(value) => value
+                .parse::<serde_json::Number>()
+                .map(serde_json::Value::Number)
+                .map_err(|error| SourceError::Generate {
+                    format: SourceFormat::Json,
+                    reason: error.to_string(),
+                }),
+            Scalar::Bool(value) => Ok(serde_json::Value::Bool(*value)),
+            Scalar::Null => Ok(serde_json::Value::Null),
+            Scalar::DateTime(_) => Err(SourceError::Generate {
                 format: SourceFormat::Json,
-                reason: error.to_string(),
+                reason: "unsupported JSON node type".to_owned(),
             }),
-        Node::Scalar(Scalar::Bool(value)) => Ok(serde_json::Value::Bool(*value)),
-        Node::Scalar(Scalar::Null) => Ok(serde_json::Value::Null),
-        Node::Scalar(Scalar::DateTime(_)) | Node::Tagged { .. } => Err(SourceError::Generate {
+        },
+        Node::Tagged { .. } => Err(SourceError::Generate {
             format: SourceFormat::Json,
             reason: "unsupported JSON node type".to_owned(),
         }),

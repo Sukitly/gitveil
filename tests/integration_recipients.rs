@@ -573,6 +573,16 @@ fn write_two_policy_manifest(fixture: &GitFixture, team: &[&str], ops: &[&str]) 
         serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
     )
     .expect("write manifest");
+    fs::write(fixture.root().join(".gitignore"), "/secret.env\n/ops.env\n")
+        .expect("write .gitignore");
+    assert_success(
+        fixture.run_gitveil(&["policy", "trust", "team"]),
+        "trust team",
+    );
+    assert_success(
+        fixture.run_gitveil(&["policy", "trust", "ops"]),
+        "trust ops",
+    );
 }
 
 // An authorization command touches exactly the selected policy: files under

@@ -25,7 +25,7 @@ impl SourceFormat {
     }
 
     /// Infers a source format from a managed filename when unambiguous.
-    pub fn infer_from_path(path: &ManagedPath) -> Option<Self> {
+    pub(crate) fn infer_from_path(path: &ManagedPath) -> Option<Self> {
         let name = path.as_str().rsplit('/').next()?;
         if name.eq_ignore_ascii_case(".env") || name.starts_with(".env.") {
             return Some(Self::Dotenv);

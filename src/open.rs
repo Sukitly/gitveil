@@ -1,13 +1,11 @@
-//! `gitveil open`: ciphertext → plaintext with key-wise merging.
+//! `gitveil open`: ciphertext -> plaintext with unified three-way merging.
 
-use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
 use crate::crypto;
-use crate::envelope::{CiphertextEnvelope, ciphertext_has_conflict_markers};
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
-use crate::source::{SourceDocument, SourceError, parse};
-use crate::workspace::Workspace;
+use crate::source::{SourceError, parse};
+use crate::workspace::{PlaintextProtection, Workspace};
 
 mod plan;
 
@@ -21,7 +19,7 @@ pub(crate) enum OpenOutcome {
     Opened,
     /// The plaintext file already held the result.
     UpToDate,
-    /// Some keys could not be arbitrated; the local side was kept for them.
+    /// Some paths or layout could not be arbitrated; the local side was kept.
     Conflicts(Vec<OpenConflict>),
 }
 
@@ -39,45 +37,34 @@ pub(crate) fn open(
 ) -> Result<Vec<OpenReport>> {
     let entries = workspace.entries(paths, profile)?;
     let _lock = workspace.lock()?;
+    let managed_paths: Vec<ManagedPath> = entries.iter().map(|e| e.path().clone()).collect();
+    let protection = workspace.probe_plaintext_protection(&managed_paths)?;
     let identities = workspace.identities();
-    let store = workspace.baseline_store();
     Ok(entries
         .into_iter()
         .map(|entry| OpenReport {
             path: entry.path().clone(),
-            result: open_entry(workspace, identities.as_deref(), store.as_ref(), &entry),
+            result: open_entry(workspace, &protection, identities.as_deref(), &entry),
         })
         .collect())
 }
 
 fn open_entry(
     workspace: &Workspace,
+    protection: &PlaintextProtection,
     identities: std::result::Result<&[age::pq::Identity], &GitveilError>,
-    store: Option<&BaselineStore>,
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<OpenOutcome> {
     let path = entry.path();
     let cipher_path = entry.ciphertext_path();
-    let ciphertext = workspace.read(&cipher_path)?.ok_or_else(|| {
+    protection.ensure(path)?;
+
+    let (ciphertext, _) = workspace.read_ciphertext_envelope(entry)?.ok_or_else(|| {
         GitveilError::configuration(format!(
             "ciphertext {cipher_path} is missing; run gitveil seal first"
         ))
     })?;
-    if ciphertext_has_conflict_markers(&ciphertext) {
-        return Err(GitveilError::new(
-            ErrorCategory::Conflict,
-            format!("{cipher_path} contains merge conflict markers; run gitveil resolve first"),
-        ));
-    }
-    let envelope = CiphertextEnvelope::parse_any(&ciphertext)
-        .map_err(|error| GitveilError::ciphertext(&cipher_path, &error.to_string()))?;
-    if envelope.format() != entry.format() {
-        return Err(GitveilError::configuration(format!(
-            "{cipher_path} carries format {} but the manifest declares {}",
-            envelope.format(),
-            entry.format()
-        )));
-    }
+
     let identities =
         identities.map_err(|error| GitveilError::new(error.category(), error.to_string()))?;
     let remote = crypto::decrypt_source(identities, &ciphertext, entry.format())?;
@@ -94,50 +81,39 @@ fn open_entry(
             error => GitveilError::source(path, entry.format(), &error.to_string()),
         })?),
     };
-    let baseline = store.and_then(|store| store.load(path));
-    let outcome = plan_open(local.as_ref(), &remote, baseline.as_ref());
-    let final_document = match &outcome.document {
-        Some(document) => {
-            let (bytes, written) = document.render_verified().map_err(|error| {
-                GitveilError::new(
-                    ErrorCategory::Integrity,
-                    format!("rendered plaintext failed verification at {path}: {error}"),
-                )
-            })?;
-            workspace.write_plaintext(path, &bytes)?;
-            Some(written)
-        }
-        None => None,
-    };
-    if !outcome.conflicts.is_empty() {
-        return Ok(OpenOutcome::Conflicts(outcome.conflicts));
-    }
-    if let Some(store) = store {
-        let synced = match (&final_document, &local) {
-            (Some(document), _) => Some(document),
-            (None, Some(local)) => Some(local),
-            (None, None) => None,
-        };
-        if let Some(synced) = synced {
-            record_baseline(store, entry, synced, &envelope)?;
-        }
-    }
-    Ok(match final_document {
-        Some(_) => OpenOutcome::Opened,
-        None => OpenOutcome::UpToDate,
-    })
-}
 
-fn record_baseline(
-    store: &BaselineStore,
-    entry: &ResolvedManifestEntry<'_>,
-    document: &SourceDocument,
-    envelope: &CiphertextEnvelope,
-) -> Result<()> {
-    let record = BaselineRecord::capture(
-        document,
-        &CipherSummary::from_envelope(envelope),
-        BaselineStore::fresh_salt(),
-    );
-    store.save(entry.path(), &record)
+    let base = workspace
+        .baseline_store()
+        .and_then(|store| store.load(path))
+        .and_then(|record| Workspace::decrypt_baseline_doc(&record, entry.format(), identities));
+
+    let plan = plan_open(local.as_ref(), &remote, base.as_ref());
+    let needs_write = match &local {
+        None => true,
+        Some(local_doc) => !local_doc.semantic_eq(&plan.document),
+    };
+    if needs_write {
+        let (bytes, _) = plan.document.render_verified().map_err(|error| {
+            GitveilError::new(
+                ErrorCategory::Integrity,
+                format!("rendered plaintext failed verification at {path}: {error}"),
+            )
+        })?;
+        workspace.write_plaintext(path, &bytes)?;
+    }
+
+    // Always anchor the baseline to the synchronized remote ciphertext so
+    // unsealed local edits (including kept conflicts) remain visible as local
+    // changes ready for `gitveil seal` and future `open` merges against this
+    // remote revision.
+    workspace.record_baseline(path, &remote, &ciphertext)?;
+
+    if !plan.conflicts.is_empty() {
+        return Ok(OpenOutcome::Conflicts(plan.conflicts));
+    }
+    Ok(if needs_write {
+        OpenOutcome::Opened
+    } else {
+        OpenOutcome::UpToDate
+    })
 }

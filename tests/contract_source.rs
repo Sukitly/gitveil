@@ -9,8 +9,8 @@ fn dotenv_preserves_comments_order_export_and_crlf() {
     let keys = document.root().mapping_keys().expect("mapping");
     assert_eq!(keys, vec!["DATABASE_URL", "ENABLED"]);
     assert_eq!(
-        document.root().get("ENABLED"),
-        Some(&Node::Scalar(Scalar::String("true".into())))
+        document.root().get("ENABLED").and_then(Node::scalar),
+        Some(&Scalar::String("true".into()))
     );
 
     let generated = document.generate().expect("dotenv generates");
@@ -35,16 +35,16 @@ fn json_preserves_order_and_scalar_types() {
         vec!["string", "number", "bool", "none", "nested"]
     );
     assert!(matches!(
-        document.root().get("string"),
-        Some(Node::Scalar(Scalar::String(_)))
+        document.root().get("string").and_then(Node::scalar),
+        Some(Scalar::String(_))
     ));
     assert!(matches!(
-        document.root().get("number"),
-        Some(Node::Scalar(Scalar::Integer(_)))
+        document.root().get("number").and_then(Node::scalar),
+        Some(Scalar::Integer(_))
     ));
     assert!(matches!(
-        document.root().get("bool"),
-        Some(Node::Scalar(Scalar::Bool(true)))
+        document.root().get("bool").and_then(Node::scalar),
+        Some(Scalar::Bool(true))
     ));
 
     let reparsed = parse(SourceFormat::Json, &document.generate().expect("generate"))
@@ -293,7 +293,7 @@ fn yaml_generate_without_layout_template_fails_closed() {
     // and must not fall back to a lossy serializer.
     let document = SourceDocument::new(
         SourceFormat::Yaml,
-        Node::Scalar(Scalar::String("secret".to_owned())),
+        Node::scalar_value(Scalar::String("secret".to_owned())),
         Layout::new(LineEnding::Lf, true),
     );
     assert!(matches!(
@@ -315,12 +315,12 @@ fn dotenv_single_quotes_keep_backslashes_literal_and_support_tab_inline_comments
     let input = b"WIN='C:\\temp\\secret' # path\nTAB=value\t# tab comment\n";
     let parsed = parse(SourceFormat::Dotenv, input).expect("parse dotenv");
     assert_eq!(
-        parsed.root().get("WIN"),
-        Some(&Node::Scalar(Scalar::String("C:\\temp\\secret".to_owned())))
+        parsed.root().get("WIN").and_then(Node::scalar),
+        Some(&Scalar::String("C:\\temp\\secret".to_owned()))
     );
     assert_eq!(
-        parsed.root().get("TAB"),
-        Some(&Node::Scalar(Scalar::String("value".to_owned())))
+        parsed.root().get("TAB").and_then(Node::scalar),
+        Some(&Scalar::String("value".to_owned()))
     );
     let rendered = String::from_utf8(parsed.generate().expect("generate")).expect("UTF-8");
     assert!(rendered.contains("WIN='C:\\temp\\secret' # path"));

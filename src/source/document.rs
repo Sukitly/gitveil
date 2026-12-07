@@ -1,10 +1,8 @@
-use std::collections::BTreeMap;
 use std::fmt;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use similar::{DiffTag, TextDiff};
 use thiserror::Error;
 use zeroize::Zeroize;
 
@@ -50,12 +48,65 @@ impl fmt::Debug for Scalar {
     }
 }
 
+/// A typed scalar leaf together with its optional non-canonical original source
+/// literal (for example `'single'`, `0x1F`, or `\u00e9`). Both semantic value
+/// and formatting literal travel together as one atomic unit through diffing,
+/// merging, encryption, and rendering.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leaf {
+    scalar: Scalar,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw: Option<String>,
+}
+
+impl Leaf {
+    fn new(scalar: Scalar) -> Self {
+        Self { scalar, raw: None }
+    }
+
+    pub(crate) fn with_raw(scalar: Scalar, raw: Option<String>) -> Self {
+        Self { scalar, raw }
+    }
+
+    pub(crate) fn scalar(&self) -> &Scalar {
+        &self.scalar
+    }
+
+    pub(crate) fn raw(&self) -> Option<&str> {
+        self.raw.as_deref()
+    }
+
+    pub(crate) fn set_raw(&mut self, raw: String) {
+        self.raw = Some(raw);
+    }
+}
+
+impl From<Scalar> for Leaf {
+    fn from(scalar: Scalar) -> Self {
+        Self::new(scalar)
+    }
+}
+
+impl Drop for Leaf {
+    fn drop(&mut self) {
+        if let Some(raw) = &mut self.raw {
+            raw.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for Leaf {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.scalar.fmt(formatter)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "node", content = "value", rename_all = "snake_case")]
 pub enum Node {
     Mapping(IndexMap<String, Node>),
     Sequence(Vec<Node>),
-    Scalar(Scalar),
+    Scalar(Leaf),
     Tagged { tag: String, value: Box<Node> },
 }
 
@@ -166,12 +217,43 @@ impl Node {
         Some(current)
     }
 
-    pub(crate) fn scalar(&self) -> Option<&Scalar> {
+    pub fn scalar_value(scalar: Scalar) -> Self {
+        Self::Scalar(Leaf::new(scalar))
+    }
+
+    pub(crate) fn at_path_mut(&mut self, path: &NodePath) -> Option<&mut Self> {
+        let mut current = self;
+        for segment in path.segments() {
+            while let Self::Tagged { value, .. } = current {
+                current = value;
+            }
+            current = match (segment, current) {
+                (PathSegment::Key(key), Self::Mapping(values)) => values.get_mut(key)?,
+                (PathSegment::Index(index), Self::Sequence(values)) => values.get_mut(*index)?,
+                _ => return None,
+            };
+        }
+        Some(current)
+    }
+
+    pub(crate) fn leaf(&self) -> Option<&Leaf> {
         match self {
-            Self::Scalar(value) => Some(value),
-            Self::Tagged { value, .. } => value.scalar(),
+            Self::Scalar(leaf) => Some(leaf),
+            Self::Tagged { value, .. } => value.leaf(),
             Self::Mapping(_) | Self::Sequence(_) => None,
         }
+    }
+
+    pub(crate) fn leaf_mut(&mut self) -> Option<&mut Leaf> {
+        match self {
+            Self::Scalar(leaf) => Some(leaf),
+            Self::Tagged { value, .. } => value.leaf_mut(),
+            Self::Mapping(_) | Self::Sequence(_) => None,
+        }
+    }
+
+    pub fn scalar(&self) -> Option<&Scalar> {
+        self.leaf().map(Leaf::scalar)
     }
 }
 
@@ -208,7 +290,7 @@ impl NodePath {
 
     /// Unambiguous canonical encoding of the path segments (`$/k:.../i:...`),
     /// immune to keys containing `.`, `[`, `/`, or `~`.
-    pub fn canonical_key(&self) -> String {
+    pub(crate) fn canonical_key(&self) -> String {
         let mut encoded = String::from("$");
         for segment in &self.0 {
             encoded.push('/');
@@ -236,7 +318,7 @@ impl NodePath {
 
     /// Top-level synchronization unit key, or `"$"` when the root is not a
     /// mapping.
-    pub fn top_level_unit(&self) -> &str {
+    pub(crate) fn top_level_unit(&self) -> &str {
         match self.0.first() {
             Some(PathSegment::Key(key)) => key.as_str(),
             _ => "$",
@@ -284,55 +366,6 @@ impl LineEnding {
         match self {
             Self::Lf => value.replace("\r\n", "\n"),
             Self::CrLf => value.replace("\r\n", "\n").replace('\n', "\r\n"),
-        }
-    }
-}
-
-/// In-memory original source representation for a single scalar leaf, kept
-/// alongside the encrypted leaf payload (never inside the serialized `Layout`)
-/// so unchanged values preserve exact literal formatting without leaking value
-/// lengths through the layout blob.
-#[derive(Clone, PartialEq, Eq)]
-pub struct RawScalar {
-    raw_source: String,
-    original_scalar: Scalar,
-}
-
-impl fmt::Debug for RawScalar {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RawScalar")
-            .field("raw_source", &"<redacted>")
-            .field("original_scalar", &self.original_scalar)
-            .finish()
-    }
-}
-
-impl Drop for RawScalar {
-    fn drop(&mut self) {
-        self.raw_source.zeroize();
-    }
-}
-
-impl RawScalar {
-    pub(crate) fn new(raw_source: String, original_scalar: Scalar) -> Self {
-        Self {
-            raw_source,
-            original_scalar,
-        }
-    }
-
-    pub(crate) fn raw_source(&self) -> &str {
-        &self.raw_source
-    }
-
-    /// Returns the original source literal when the semantic scalar at this
-    /// path has not changed since parsing or decrypting.
-    pub(crate) fn preserved_raw(&self, current: &Scalar) -> Option<&str> {
-        if &self.original_scalar == current {
-            Some(&self.raw_source)
-        } else {
-            None
         }
     }
 }
@@ -441,6 +474,8 @@ impl Default for JsonIndent {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FormatLayout {
     Dotenv {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        leading_comments: Vec<String>,
         entries: Vec<DotenvLayout>,
         trailing_comments: Vec<String>,
     },
@@ -463,10 +498,12 @@ impl fmt::Debug for FormatLayout {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Dotenv {
+                leading_comments,
                 entries,
                 trailing_comments,
             } => formatter
                 .debug_struct("Dotenv")
+                .field("leading_comment_count", &leading_comments.len())
                 .field("entries", entries)
                 .field("trailing_comment_count", &trailing_comments.len())
                 .finish(),
@@ -514,9 +551,13 @@ impl Drop for Layout {
     fn drop(&mut self) {
         match &mut self.format {
             FormatLayout::Dotenv {
+                leading_comments,
                 entries,
                 trailing_comments,
             } => {
+                for comment in leading_comments {
+                    comment.zeroize();
+                }
                 for comment in trailing_comments {
                     comment.zeroize();
                 }
@@ -545,13 +586,14 @@ impl Layout {
         Self::new_for_format(SourceFormat::Json, line_ending, trailing_newline)
     }
 
-    pub fn new_for_format(
+    pub(crate) fn new_for_format(
         format: SourceFormat,
         line_ending: LineEnding,
         trailing_newline: bool,
     ) -> Self {
         let format = match format {
             SourceFormat::Dotenv => FormatLayout::Dotenv {
+                leading_comments: Vec::new(),
                 entries: Vec::new(),
                 trailing_comments: Vec::new(),
             },
@@ -582,6 +624,24 @@ impl Layout {
         &self.format
     }
 
+    pub(crate) fn set_leading_comments(&mut self, comments: Vec<String>) {
+        if let FormatLayout::Dotenv {
+            leading_comments, ..
+        } = &mut self.format
+        {
+            *leading_comments = comments;
+        }
+    }
+
+    pub(crate) fn leading_comments(&self) -> &[String] {
+        match &self.format {
+            FormatLayout::Dotenv {
+                leading_comments, ..
+            } => leading_comments,
+            _ => &[],
+        }
+    }
+
     pub(crate) fn set_trailing_comments(&mut self, comments: Vec<String>) {
         if let FormatLayout::Dotenv {
             trailing_comments, ..
@@ -606,6 +666,7 @@ impl Layout {
             other => {
                 if !new_entries.is_empty() {
                     *other = FormatLayout::Dotenv {
+                        leading_comments: Vec::new(),
                         entries: new_entries,
                         trailing_comments: Vec::new(),
                     };
@@ -667,329 +728,54 @@ impl Layout {
         }
     }
 
-    pub fn merge_three_way(base: &Self, ours: &Self, theirs: &Self) -> Option<Self> {
-        if ours == theirs {
-            return Some(ours.clone());
-        }
-        if ours == base {
-            return Some(theirs.clone());
-        }
-        if theirs == base {
-            return Some(ours.clone());
-        }
-        let line_ending = merge_field(&base.line_ending, &ours.line_ending, &theirs.line_ending)?;
-        let trailing_newline = merge_field(
-            &base.trailing_newline,
-            &ours.trailing_newline,
-            &theirs.trailing_newline,
-        )?;
-        let format = match (&base.format, &ours.format, &theirs.format) {
-            (
-                FormatLayout::Dotenv {
-                    entries: base_entries,
-                    trailing_comments: base_trailing,
-                },
-                FormatLayout::Dotenv {
-                    entries: our_entries,
-                    trailing_comments: our_trailing,
-                },
-                FormatLayout::Dotenv {
-                    entries: their_entries,
-                    trailing_comments: their_trailing,
-                },
-            ) => FormatLayout::Dotenv {
-                entries: merge_dotenv(base_entries, our_entries, their_entries)?,
-                trailing_comments: merge_field(base_trailing, our_trailing, their_trailing)?,
-            },
-            (
-                FormatLayout::Json {
-                    indent: base_i,
-                    colon_space: base_cs,
-                    template: base_t,
-                },
-                FormatLayout::Json {
-                    indent: our_i,
-                    colon_space: our_cs,
-                    template: our_t,
-                },
-                FormatLayout::Json {
-                    indent: their_i,
-                    colon_space: their_cs,
-                    template: their_t,
-                },
-            ) => FormatLayout::Json {
-                indent: merge_field(base_i, our_i, their_i)?,
-                colon_space: merge_field(base_cs, our_cs, their_cs)?,
-                // JSON carries no comments; if both sides structurally altered
-                // the text in overlapping lines, drop the template and let the
-                // formatter render the merged tree with preserved indent/spacing.
-                template: merge_template(base_t.as_ref(), our_t.as_ref(), their_t.as_ref())
-                    .ok()
-                    .flatten(),
-            },
-            (
-                FormatLayout::Yaml { template: base_t },
-                FormatLayout::Yaml { template: our_t },
-                FormatLayout::Yaml { template: their_t },
-            ) => FormatLayout::Yaml {
-                template: merge_template(base_t.as_ref(), our_t.as_ref(), their_t.as_ref()).ok()?,
-            },
-            (
-                FormatLayout::Toml { template: base_t },
-                FormatLayout::Toml { template: our_t },
-                FormatLayout::Toml { template: their_t },
-            ) => FormatLayout::Toml {
-                template: merge_template(base_t.as_ref(), our_t.as_ref(), their_t.as_ref()).ok()?,
-            },
-            _ => return None,
-        };
-        Some(Self {
+    pub(super) const fn from_parts(
+        line_ending: LineEnding,
+        trailing_newline: bool,
+        format: FormatLayout,
+    ) -> Self {
+        Self {
             line_ending,
             trailing_newline,
             format,
-        })
-    }
-}
-
-fn merge_field<T: Clone + PartialEq>(base: &T, ours: &T, theirs: &T) -> Option<T> {
-    if ours == theirs {
-        Some(ours.clone())
-    } else if ours == base {
-        Some(theirs.clone())
-    } else if theirs == base {
-        Some(ours.clone())
-    } else {
-        None
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LineHunk {
-    start: usize,
-    end: usize,
-    replacement: String,
-}
-
-fn merge_template(
-    base: Option<&Template>,
-    ours: Option<&Template>,
-    theirs: Option<&Template>,
-) -> std::result::Result<Option<Template>, ()> {
-    if ours == theirs {
-        return Ok(ours.cloned());
-    }
-    if ours == base {
-        return Ok(theirs.cloned());
-    }
-    if theirs == base {
-        return Ok(ours.cloned());
-    }
-    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
-        return Err(());
-    };
-    let body = if ours.body == theirs.body {
-        ours.body.clone()
-    } else if ours.body == base.body {
-        theirs.body.clone()
-    } else if theirs.body == base.body {
-        ours.body.clone()
-    } else {
-        merge_text_lines(&base.body, &ours.body, &theirs.body).ok_or(())?
-    };
-    let placeholders = merge_placeholders(
-        &body,
-        &base.placeholders,
-        &ours.placeholders,
-        &theirs.placeholders,
-    );
-    Ok(Some(Template::new(body, placeholders)))
-}
-
-fn merge_placeholders(
-    merged_body: &str,
-    base: &[Placeholder],
-    ours: &[Placeholder],
-    theirs: &[Placeholder],
-) -> Vec<Placeholder> {
-    let base_map: BTreeMap<String, &Placeholder> = base
-        .iter()
-        .map(|entry| (entry.path().canonical_key(), entry))
-        .collect();
-    let ours_map: BTreeMap<String, &Placeholder> = ours
-        .iter()
-        .map(|entry| (entry.path().canonical_key(), entry))
-        .collect();
-    let theirs_map: BTreeMap<String, &Placeholder> = theirs
-        .iter()
-        .map(|entry| (entry.path().canonical_key(), entry))
-        .collect();
-
-    let mut ordered_keys = Vec::new();
-    for list in [ours, theirs, base] {
-        for entry in list {
-            let key = entry.path().canonical_key();
-            if !ordered_keys.contains(&key) {
-                ordered_keys.push(key);
-            }
         }
     }
 
-    let mut merged = Vec::new();
-    for key in ordered_keys {
-        let base_p = base_map.get(&key).copied();
-        let our_p = ours_map.get(&key).copied();
-        let their_p = theirs_map.get(&key).copied();
-        let chosen = match (base_p, our_p, their_p) {
-            (_, Some(our), Some(their)) if our == their => our.clone(),
-            (Some(b), Some(our), Some(their)) if our == b => their.clone(),
-            (Some(b), Some(our), Some(their)) if their == b => our.clone(),
-            (_, Some(our), Some(their)) => {
-                if merged_body.contains(our.token()) {
-                    our.clone()
-                } else {
-                    their.clone()
-                }
-            }
-            (_, Some(our), None) => our.clone(),
-            (_, None, Some(their)) => their.clone(),
-            (Some(b), None, None) => b.clone(),
-            (None, None, None) => continue,
-        };
-        if merged_body.contains(chosen.token()) {
-            merged.push(chosen);
-        }
-    }
-    merged
-}
-
-fn merge_text_lines(base: &str, ours: &str, theirs: &str) -> Option<String> {
-    let mut hunks = line_hunks(base, ours);
-    for their_hunk in line_hunks(base, theirs) {
-        if let Some(our_hunk) = hunks
-            .iter_mut()
-            .find(|hunk| line_hunks_overlap(hunk, &their_hunk))
+    /// Ensures every dotenv entry present in `fallback` is also represented in
+    /// `self` when a key was introduced from the opposite side.
+    pub(crate) fn supplement_dotenv(&self, fallback: &Self) -> Self {
+        let mut cloned = self.clone();
+        if let (
+            FormatLayout::Dotenv { entries, .. },
+            FormatLayout::Dotenv {
+                entries: fallback_entries,
+                ..
+            },
+        ) = (&mut cloned.format, &fallback.format)
         {
-            if *our_hunk == their_hunk {
-                continue;
-            }
-            if is_pure_key_insert(our_hunk) && is_pure_key_insert(&their_hunk) {
-                if !our_hunk.replacement.ends_with('\n') {
-                    our_hunk.replacement.push('\n');
+            for entry in fallback_entries {
+                if !entries.iter().any(|existing| existing.key == entry.key) {
+                    entries.push(entry.clone());
                 }
-                our_hunk.replacement.push_str(&their_hunk.replacement);
-                continue;
             }
-            return None;
         }
-        hunks.push(their_hunk);
+        cloned
     }
-    hunks.sort_by_key(|hunk| (hunk.start, hunk.end));
-    let lines = base.split_inclusive('\n').collect::<Vec<_>>();
-    let mut merged = String::with_capacity(base.len());
-    let mut cursor = 0;
-    for hunk in hunks {
-        if hunk.start < cursor || hunk.end > lines.len() {
-            return None;
-        }
-        merged.push_str(&lines[cursor..hunk.start].concat());
-        merged.push_str(&hunk.replacement);
-        cursor = hunk.end;
-    }
-    merged.push_str(&lines[cursor..].concat());
-    Some(merged)
-}
 
-/// Returns true only when a hunk is a pure insertion (zero replaced/deleted
-/// base lines) consisting exclusively of non-comment placeholder key-value
-/// lines (no comment additions or edits that could conflict silently).
-fn is_pure_key_insert(hunk: &LineHunk) -> bool {
-    if hunk.start != hunk.end || hunk.replacement.is_empty() {
-        return false;
-    }
-    hunk.replacement.lines().all(|line| {
-        let trimmed = line.trim();
-        !trimmed.is_empty()
-            && !trimmed.starts_with('#')
-            && !trimmed.contains(" #")
-            && !trimmed.contains("\t#")
-            && (trimmed.contains("\u{001f}GV_") || trimmed.contains("__GV_"))
-    })
-}
-
-fn line_hunks(base: &str, side: &str) -> Vec<LineHunk> {
-    let side_lines = side.split_inclusive('\n').collect::<Vec<_>>();
-    TextDiff::from_lines(base, side)
-        .ops()
-        .iter()
-        .filter(|operation| operation.tag() != DiffTag::Equal)
-        .map(|operation| LineHunk {
-            start: operation.old_range().start,
-            end: operation.old_range().end,
-            replacement: side_lines[operation.new_range()].concat(),
-        })
-        .collect()
-}
-
-fn line_hunks_overlap(left: &LineHunk, right: &LineHunk) -> bool {
-    if left.start == left.end && right.start == right.end {
-        return left.start == right.start;
-    }
-    left.start < right.end && right.start < left.end
-        || left.start == right.start
-        || left.end == right.end && left.start != left.end && right.start != right.end
-}
-
-fn merge_dotenv(
-    base: &[DotenvLayout],
-    ours: &[DotenvLayout],
-    theirs: &[DotenvLayout],
-) -> Option<Vec<DotenvLayout>> {
-    let shared = base
-        .iter()
-        .filter(|entry| {
-            ours.iter().any(|other| other.key == entry.key)
-                && theirs.iter().any(|other| other.key == entry.key)
-        })
-        .map(|entry| entry.key.clone())
-        .collect::<Vec<_>>();
-    let shared_order = |entries: &[DotenvLayout]| {
-        entries
-            .iter()
-            .filter(|entry| shared.contains(&entry.key))
-            .map(|entry| entry.key.clone())
-            .collect::<Vec<_>>()
-    };
-    let base_shared = shared_order(base);
-    let ours_shared = shared_order(ours);
-    let theirs_shared = shared_order(theirs);
-    let (primary, secondary) = if ours_shared == theirs_shared {
-        (ours, theirs)
-    } else if ours_shared == base_shared {
-        (theirs, ours)
-    } else if theirs_shared == base_shared {
-        (ours, theirs)
-    } else {
-        return None;
-    };
-    let mut order = Vec::with_capacity(base.len().max(ours.len()).max(theirs.len()));
-    for entries in [primary, secondary, base] {
-        for entry in entries {
-            if !order.contains(&entry.key) {
-                order.push(entry.key.clone());
+    /// Replaces the `DotenvLayout` entry for `key` with `entry` (or removes it
+    /// if `None`), used when a key conflict resolves to a specific side.
+    pub(crate) fn set_dotenv_entry(&mut self, key: &str, entry: Option<DotenvLayout>) {
+        if let FormatLayout::Dotenv { entries, .. } = &mut self.format {
+            if let Some(existing) = entries.iter_mut().find(|item| item.key == key) {
+                if let Some(replacement) = entry {
+                    *existing = replacement;
+                } else {
+                    entries.retain(|item| item.key != key);
+                }
+            } else if let Some(replacement) = entry {
+                entries.push(replacement);
             }
         }
     }
-    let mut merged = Vec::with_capacity(order.len());
-    for key in order {
-        let base_entry = base.iter().find(|entry| entry.key == key);
-        let our_entry = ours.iter().find(|entry| entry.key == key);
-        let their_entry = theirs.iter().find(|entry| entry.key == key);
-        let entry = merge_field(&base_entry, &our_entry, &their_entry)?;
-        if let Some(entry) = entry {
-            merged.push(entry.clone());
-        }
-    }
-    Some(merged)
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -997,8 +783,6 @@ pub struct SourceDocument {
     format: SourceFormat,
     root: Node,
     layout: Layout,
-    #[serde(skip)]
-    raw_scalars: BTreeMap<NodePath, RawScalar>,
 }
 
 impl fmt::Debug for SourceDocument {
@@ -1008,7 +792,6 @@ impl fmt::Debug for SourceDocument {
             .field("format", &self.format)
             .field("root", &self.root)
             .field("layout", &self.layout)
-            .field("raw_scalars_count", &self.raw_scalars.len())
             .finish()
     }
 }
@@ -1019,21 +802,6 @@ impl SourceDocument {
             format,
             root,
             layout,
-            raw_scalars: BTreeMap::new(),
-        }
-    }
-
-    pub(crate) fn with_raw_scalars(
-        format: SourceFormat,
-        root: Node,
-        layout: Layout,
-        raw_scalars: BTreeMap<NodePath, RawScalar>,
-    ) -> Self {
-        Self {
-            format,
-            root,
-            layout,
-            raw_scalars,
         }
     }
 
@@ -1049,34 +817,11 @@ impl SourceDocument {
         &self.layout
     }
 
-    pub(crate) fn raw_scalars(&self) -> &BTreeMap<NodePath, RawScalar> {
-        &self.raw_scalars
-    }
-
-    pub(crate) fn preserved_raw(&self, path: &NodePath, current: &Scalar) -> Option<&str> {
-        self.raw_scalars
-            .get(path)
-            .and_then(|raw| raw.preserved_raw(current))
-    }
-
     pub fn semantic_eq(&self, other: &Self) -> bool {
-        self.format == other.format
-            && self.root == other.root
-            && self.layout == other.layout
-            && self.effective_raw_scalars() == other.effective_raw_scalars()
+        self.format == other.format && self.root == other.root && self.layout == other.layout
     }
 
-    pub(crate) fn effective_raw_scalars(&self) -> BTreeMap<&NodePath, &str> {
-        self.raw_scalars
-            .iter()
-            .filter_map(|(path, raw)| {
-                let current = self.root.at_path(path)?.scalar()?;
-                raw.preserved_raw(current).map(|text| (path, text))
-            })
-            .collect()
-    }
-
-    /// Compares format and semantic data (all mapping keys and values,
+    /// Compares format and semantic data (all mapping keys and scalar values,
     /// allowing CST-reconciled key insertion order in TOML/YAML).
     pub fn data_eq(&self, other: &Self) -> bool {
         self.format == other.format && nodes_data_eq(&self.root, &other.root)
@@ -1128,7 +873,7 @@ fn nodes_data_eq(left: &Node, right: &Node) -> bool {
                     .zip(right_seq)
                     .all(|(l, r)| nodes_data_eq(l, r))
         }
-        (Node::Scalar(l), Node::Scalar(r)) => l == r,
+        (Node::Scalar(l), Node::Scalar(r)) => l.scalar() == r.scalar(),
         (Node::Tagged { tag: lt, value: lv }, Node::Tagged { tag: rt, value: rv }) => {
             lt == rt && nodes_data_eq(lv, rv)
         }
@@ -1140,6 +885,8 @@ fn nodes_data_eq(left: &Node, right: &Node) -> bool {
 pub enum SourceError {
     #[error("{format} input is not UTF-8")]
     NonUtf8 { format: SourceFormat },
+    #[error("{format} input begins with a UTF-8 BOM; remove the BOM before sealing")]
+    Utf8Bom { format: SourceFormat },
     #[error("invalid {format} document")]
     Parse {
         format: SourceFormat,

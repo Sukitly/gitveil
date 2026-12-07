@@ -1,19 +1,29 @@
 mod document;
 mod dotenv;
 mod json;
+mod layout_merge;
 mod strict;
 mod toml;
 mod yaml;
 
 pub use document::{
-    DotenvLayout, FormatLayout, JsonIndent, Layout, LineEnding, Node, NodePath, PathSegment,
-    Placeholder, QuoteStyle, RawScalar, Scalar, SourceDocument, SourceError, Template,
+    DotenvLayout, FormatLayout, JsonIndent, Layout, Leaf, LineEnding, Node, NodePath, PathSegment,
+    Placeholder, QuoteStyle, Scalar, SourceDocument, SourceError, Template,
 };
+pub(crate) use layout_merge::LayoutMerge;
 
 use crate::config::SourceFormat;
 
 pub fn parse(format: SourceFormat, input: &[u8]) -> Result<SourceDocument, SourceError> {
     let text = std::str::from_utf8(input).map_err(|_| SourceError::NonUtf8 { format })?;
+    if text.starts_with('\u{feff}')
+        && matches!(
+            format,
+            SourceFormat::Dotenv | SourceFormat::Json | SourceFormat::Toml
+        )
+    {
+        return Err(SourceError::Utf8Bom { format });
+    }
     if has_conflict_markers(text) {
         return Err(SourceError::ConflictMarkers { format });
     }

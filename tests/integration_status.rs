@@ -160,6 +160,7 @@ fn status_reports_an_index_conflict_without_worktree_markers() {
         fixture.run_git(&["checkout", "-q", "main"]),
         "checkout main",
     );
+    assert_success(fixture.run_gitveil(&["open"]), "open after checkout main");
     seal_and_commit(&fixture, "A=main\n", "main change");
     let merge = fixture.run_git(&["merge", "--no-edit", "feature"]);
     assert!(!merge.status.success(), "ciphertext merge must conflict");

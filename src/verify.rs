@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use crate::envelope::{CiphertextEnvelope, is_legacy_v1_sops_envelope};
+use crate::envelope::CiphertextEnvelope;
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ManifestEntry;
 use crate::path::ManagedPath;
@@ -79,10 +79,7 @@ fn scan_plaintext_history(
             // The commit removed the path; nothing leaked by it.
             continue;
         };
-        // Historical commits may contain valid v2 envelopes or legacy v1 SOPS
-        // ciphertext blobs from pre-v2 repositories; those are encrypted
-        // ciphertext, not plaintext leaks.
-        if is_valid_envelope(&bytes) {
+        if CiphertextEnvelope::parse_any(&bytes).is_ok() {
             continue;
         }
         report.violations.push(Violation::PlaintextInHistory {
@@ -91,10 +88,6 @@ fn scan_plaintext_history(
         });
     }
     Ok(())
-}
-
-fn is_valid_envelope(bytes: &[u8]) -> bool {
-    CiphertextEnvelope::parse_any(bytes).is_ok() || is_legacy_v1_sops_envelope(bytes)
 }
 
 fn scan_ciphertext_history(
@@ -111,12 +104,6 @@ fn scan_ciphertext_history(
             continue;
         };
         report.scanned_blobs += 1;
-        if is_legacy_v1_sops_envelope(&bytes) {
-            // Repositories upgraded from Gitveil 0.1/0.2 carry historical v1 SOPS
-            // ciphertext commits. Accept those read-only in history scans while
-            // still rejecting fake or plaintext blobs.
-            continue;
-        }
         let outcome = CiphertextEnvelope::parse_any(&bytes)
             .map_err(|error| error.to_string())
             .and_then(|envelope| {

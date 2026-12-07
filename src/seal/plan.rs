@@ -38,7 +38,6 @@ pub(super) fn resembles_envelope(input: &[u8]) -> bool {
             && input
                 .windows(b"\"wrappedKey\"".len())
                 .any(|window| window == b"\"wrappedKey\"")
-        || input.starts_with(b"gitveil_v")
 }
 
 #[cfg(test)]
@@ -80,7 +79,6 @@ mod tests {
         assert!(resembles_envelope(
             br#"{"version":2,"cipher":"xchacha20poly1305","recipients":[{"wrappedKey":"x"}]}"#
         ));
-        assert!(resembles_envelope(b"gitveil_v1_dotenv:\n  data: {}\n"));
         assert!(!resembles_envelope(b"A=1\nB=2\n"));
     }
 

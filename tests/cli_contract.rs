@@ -178,18 +178,20 @@ fn invalid_manifest_entries_are_rejected_with_the_offending_field() {
 }
 
 #[test]
-fn legacy_manifest_reports_a_breaking_migration_error() {
+fn incomplete_manifest_is_rejected_without_fallback() {
     let fixture = GitFixture::new();
     fs::write(
         fixture.root().join(".gitveilrc.json"),
         r#"{ "files": [ { "path": "secret.env", "format": "dotenv" } ] }"#,
     )
-    .expect("write legacy manifest");
+    .expect("write incomplete manifest");
     let output = fixture.run_gitveil(&["status"]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("legacy"), "stderr: {stderr}");
-    assert!(stderr.contains("recipientPolicies"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("invalid .gitveilrc.json"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

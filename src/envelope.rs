@@ -26,11 +26,11 @@ use crate::source::{NodePath, PathSegment, Scalar};
 pub const ENVELOPE_VERSION: u32 = 2;
 pub const ENVELOPE_CIPHER: &str = "xchacha20poly1305";
 pub const RECIPIENT_SCHEME: &str = "age-mlkem768x25519";
-pub const LEAF_TOKEN_PREFIX: &str = "GV2[";
-pub const LEAF_TOKEN_SUFFIX: &str = "]";
-pub const LEAF_NONCE_BYTES: usize = 24;
-pub const LEAF_TAG_BYTES: usize = 16;
-pub const MAC_BYTES: usize = 32;
+const LEAF_TOKEN_PREFIX: &str = "GV2[";
+const LEAF_TOKEN_SUFFIX: &str = "]";
+pub(crate) const LEAF_NONCE_BYTES: usize = 24;
+const LEAF_TAG_BYTES: usize = 16;
+const MAC_BYTES: usize = 32;
 
 const AGE_ARMOR_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
 const AGE_ARMOR_FOOTER: &str = "-----END AGE ENCRYPTED FILE-----";
@@ -47,7 +47,7 @@ const SCALAR_TAG_DATETIME: u8 = 0x06;
 const SCALAR_FLAG_HAS_RAW: u8 = 0x80;
 /// Bucket size in bytes for leaf plaintext padding to conceal short scalar
 /// types (`null`, `bool`, empty string) and exact short secret lengths.
-pub(crate) const LEAF_PADDING_BUCKET: usize = 32;
+const LEAF_PADDING_BUCKET: usize = 32;
 const LEAF_LEN_PREFIX_BYTES: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,7 +57,7 @@ pub struct WrappedRecipient {
 }
 
 impl WrappedRecipient {
-    pub fn new(recipient: AgeRecipient, wrapped_key: String) -> Result<Self, EnvelopeError> {
+    pub(crate) fn new(recipient: AgeRecipient, wrapped_key: String) -> Result<Self, EnvelopeError> {
         validate_wrapped_key(&wrapped_key)?;
         Ok(Self {
             recipient,
@@ -65,11 +65,11 @@ impl WrappedRecipient {
         })
     }
 
-    pub fn recipient(&self) -> &AgeRecipient {
+    pub(crate) fn recipient(&self) -> &AgeRecipient {
         &self.recipient
     }
 
-    pub fn wrapped_key(&self) -> &str {
+    pub(crate) fn wrapped_key(&self) -> &str {
         &self.wrapped_key
     }
 }
@@ -179,7 +179,7 @@ impl CiphertextEnvelope {
 
     /// Parses and validates a Gitveil v2 ciphertext envelope without requiring
     /// any private key.
-    pub fn parse_any(input: &[u8]) -> Result<Self, EnvelopeError> {
+    pub(crate) fn parse_any(input: &[u8]) -> Result<Self, EnvelopeError> {
         let text = std::str::from_utf8(input).map_err(|_| EnvelopeError::NonUtf8)?;
         let raw: RawEnvelope =
             serde_json::from_str(text).map_err(|error| EnvelopeError::Json(error.to_string()))?;
@@ -233,7 +233,7 @@ impl CiphertextEnvelope {
 
     /// Serializes the envelope as canonical pretty-printed JSON with a
     /// trailing newline.
-    pub fn to_json_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
+    pub(crate) fn to_json_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
         let serialized = SerializedEnvelope {
             version: ENVELOPE_VERSION,
             format: self.format.as_str(),
@@ -261,7 +261,7 @@ impl CiphertextEnvelope {
         self.format
     }
 
-    pub fn recipients(&self) -> &[WrappedRecipient] {
+    pub(crate) fn recipients(&self) -> &[WrappedRecipient] {
         &self.recipients
     }
 
@@ -269,15 +269,15 @@ impl CiphertextEnvelope {
         &self.age_recipients
     }
 
-    pub fn data(&self) -> &EncryptedNode {
+    pub(crate) fn data(&self) -> &EncryptedNode {
         &self.data
     }
 
-    pub fn layout_ciphertext(&self) -> &str {
+    pub(crate) fn layout_ciphertext(&self) -> &str {
         &self.layout
     }
 
-    pub fn mac(&self) -> &str {
+    pub(crate) fn mac(&self) -> &str {
         &self.mac
     }
 
@@ -292,7 +292,7 @@ impl CiphertextEnvelope {
     }
 
     /// Returns the canonical byte transcript authenticated by the envelope MAC.
-    pub fn mac_input(&self) -> Vec<u8> {
+    pub(crate) fn mac_input(&self) -> Vec<u8> {
         build_mac_input(self.format, &self.data, &self.layout)
     }
 }
@@ -497,7 +497,7 @@ pub(crate) fn decode_leaf_token(
     Ok((nonce, raw[LEAF_NONCE_BYTES..].to_vec()))
 }
 
-pub(crate) fn is_valid_leaf_token(token: &str) -> bool {
+fn is_valid_leaf_token(token: &str) -> bool {
     decode_leaf_token(token).is_ok()
 }
 
@@ -509,231 +509,6 @@ pub(crate) fn ciphertext_has_conflict_markers(input: &[u8]) -> bool {
     text.lines().any(|line| {
         line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>")
     })
-}
-
-/// Read-only structural recognizer for legacy v1 (Gitveil 0.1/0.2 SOPS)
-/// ciphertext blobs in Git history. Used strictly by `gitveil verify` so
-/// repositories upgraded from 0.2.0 do not treat historical v1 SOPS ciphertext
-/// commits as plaintext leaks or corrupt v2 envelopes. Gitveil never decrypts
-/// or writes SOPS envelopes.
-///
-/// Requires both valid SOPS metadata (`mac`, `lastmodified`, `version`) and
-/// that every data leaf outside the `sops` metadata section is an `ENC[...]`
-/// token, so partially encrypted files (e.g. `unencrypted_suffix` plaintext
-/// values or spoofed SOPS wrappers) still fail closed.
-pub fn is_legacy_v1_sops_envelope(input: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(input) else {
-        return false;
-    };
-    if !text.contains("ENC[AES256_GCM,data:") {
-        return false;
-    }
-    is_legacy_sops_json(text)
-        || is_legacy_sops_toml(text)
-        || is_legacy_sops_yaml(text)
-        || is_legacy_sops_dotenv(text)
-}
-
-fn is_sops_enc_token(value: &str) -> bool {
-    value.starts_with("ENC[AES256_GCM,data:")
-        && value.ends_with(']')
-        && value.contains(",iv:")
-        && value.contains(",tag:")
-}
-
-fn is_legacy_sops_json(text: &str) -> bool {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text) else {
-        return false;
-    };
-    let Some(serde_json::Value::Object(sops)) = map.get("sops") else {
-        return false;
-    };
-    let valid_meta = sops
-        .get("mac")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(is_sops_enc_token)
-        && sops.contains_key("lastmodified")
-        && sops.contains_key("version");
-    if !valid_meta {
-        return false;
-    }
-    let mut encrypted_leaves = 0_usize;
-    for (key, value) in &map {
-        if key == "sops" {
-            continue;
-        }
-        if !all_json_leaves_sops_encrypted(value, &mut encrypted_leaves) {
-            return false;
-        }
-    }
-    encrypted_leaves > 0
-}
-
-fn all_json_leaves_sops_encrypted(value: &serde_json::Value, count: &mut usize) -> bool {
-    match value {
-        serde_json::Value::Object(map) => map
-            .values()
-            .all(|child| all_json_leaves_sops_encrypted(child, count)),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .all(|child| all_json_leaves_sops_encrypted(child, count)),
-        serde_json::Value::String(text) if is_sops_enc_token(text) => {
-            *count += 1;
-            true
-        }
-        _ => false,
-    }
-}
-
-fn is_legacy_sops_yaml(text: &str) -> bool {
-    let Ok(yaml_serde::Value::Mapping(map)) = yaml_serde::from_str::<yaml_serde::Value>(text)
-    else {
-        return false;
-    };
-    let sops_key = yaml_serde::Value::String("sops".to_owned());
-    let Some(yaml_serde::Value::Mapping(sops)) = map.get(&sops_key) else {
-        return false;
-    };
-    let valid_meta = sops
-        .get(yaml_serde::Value::String("mac".to_owned()))
-        .and_then(yaml_serde::Value::as_str)
-        .is_some_and(is_sops_enc_token)
-        && sops.contains_key(yaml_serde::Value::String("lastmodified".to_owned()))
-        && sops.contains_key(yaml_serde::Value::String("version".to_owned()));
-    if !valid_meta {
-        return false;
-    }
-    let mut encrypted_leaves = 0_usize;
-    for (key, value) in &map {
-        if key == &sops_key {
-            continue;
-        }
-        if !all_yaml_leaves_sops_encrypted(value, &mut encrypted_leaves) {
-            return false;
-        }
-    }
-    encrypted_leaves > 0
-}
-
-fn all_yaml_leaves_sops_encrypted(value: &yaml_serde::Value, count: &mut usize) -> bool {
-    match value {
-        yaml_serde::Value::Mapping(map) => map
-            .values()
-            .all(|child| all_yaml_leaves_sops_encrypted(child, count)),
-        yaml_serde::Value::Sequence(items) => items
-            .iter()
-            .all(|child| all_yaml_leaves_sops_encrypted(child, count)),
-        yaml_serde::Value::Tagged(tagged) => all_yaml_leaves_sops_encrypted(&tagged.value, count),
-        yaml_serde::Value::String(text) if is_sops_enc_token(text) => {
-            *count += 1;
-            true
-        }
-        _ => false,
-    }
-}
-
-fn is_legacy_sops_toml(text: &str) -> bool {
-    let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
-        return false;
-    };
-    let Some(sops) = document.get("sops").and_then(toml_edit::Item::as_table) else {
-        return false;
-    };
-    let valid_meta = sops
-        .get("mac")
-        .and_then(toml_edit::Item::as_str)
-        .is_some_and(is_sops_enc_token)
-        && sops.contains_key("lastmodified")
-        && sops.contains_key("version");
-    if !valid_meta {
-        return false;
-    }
-    let mut encrypted_leaves = 0_usize;
-    for (key, item) in document.as_table() {
-        if key == "sops" {
-            continue;
-        }
-        if !all_toml_leaves_sops_encrypted(item, &mut encrypted_leaves) {
-            return false;
-        }
-    }
-    encrypted_leaves > 0
-}
-
-fn all_toml_leaves_sops_encrypted(item: &toml_edit::Item, count: &mut usize) -> bool {
-    match item {
-        toml_edit::Item::Table(table) => table
-            .iter()
-            .all(|(_, child)| all_toml_leaves_sops_encrypted(child, count)),
-        toml_edit::Item::ArrayOfTables(tables) => tables.iter().all(|table| {
-            table
-                .iter()
-                .all(|(_, child)| all_toml_leaves_sops_encrypted(child, count))
-        }),
-        toml_edit::Item::Value(value) => all_toml_value_leaves_sops_encrypted(value, count),
-        toml_edit::Item::None => false,
-    }
-}
-
-fn all_toml_value_leaves_sops_encrypted(value: &toml_edit::Value, count: &mut usize) -> bool {
-    match value {
-        toml_edit::Value::Array(items) => items
-            .iter()
-            .all(|child| all_toml_value_leaves_sops_encrypted(child, count)),
-        toml_edit::Value::InlineTable(table) => table
-            .iter()
-            .all(|(_, child)| all_toml_value_leaves_sops_encrypted(child, count)),
-        toml_edit::Value::String(formatted) if is_sops_enc_token(formatted.value()) => {
-            *count += 1;
-            true
-        }
-        _ => false,
-    }
-}
-
-fn is_legacy_sops_dotenv(text: &str) -> bool {
-    let mut has_mac = false;
-    let mut has_lastmodified = false;
-    let mut has_version = false;
-    let mut encrypted_leaves = 0_usize;
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let body = line.strip_prefix("export ").map_or(line, str::trim_start);
-        let Some((key, raw_value)) = body.split_once('=') else {
-            return false;
-        };
-        let key = key.trim();
-        let value = raw_value.trim();
-        let unquoted = value
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .or_else(|| {
-                value
-                    .strip_prefix('\'')
-                    .and_then(|rest| rest.strip_suffix('\''))
-            })
-            .unwrap_or(value);
-        if key == "sops_mac" {
-            if !is_sops_enc_token(unquoted) {
-                return false;
-            }
-            has_mac = true;
-        } else if key == "sops_lastmodified" {
-            has_lastmodified = true;
-        } else if key == "sops_version" {
-            has_version = true;
-        } else if key.starts_with("sops_") {
-            // Other SOPS metadata fields (e.g. age recipients, kms, pgp).
-        } else if is_sops_enc_token(unquoted) {
-            encrypted_leaves += 1;
-        } else {
-            return false;
-        }
-    }
-    has_mac && has_lastmodified && has_version && encrypted_leaves > 0
 }
 
 fn push_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) {

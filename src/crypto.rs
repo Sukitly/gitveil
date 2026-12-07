@@ -6,8 +6,7 @@
 //! - Leaf and layout encryption: `XChaCha20-Poly1305` (256-bit key, 192-bit random nonce)
 //! - Whole-envelope integrity: `HMAC-SHA256` with constant-time verification
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::Read;
 
@@ -29,7 +28,7 @@ use crate::envelope::{
 };
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy};
-use crate::source::{Layout, Node, NodePath, RawScalar, SourceDocument};
+use crate::source::{Layout, Leaf, Node, NodePath, SourceDocument};
 
 const DATA_KEY_BYTES: usize = 32;
 const WRAPPED_PAYLOAD_BYTES: usize = 1 + DATA_KEY_BYTES + 32;
@@ -94,7 +93,6 @@ pub fn encrypt_new(document: &SourceDocument, policy: &AgeRecipientPolicy) -> Re
         document.format(),
         document.root(),
         &NodePath::root(),
-        document.raw_scalars(),
         None,
     )?;
     let layout = encrypt_layout(&cipher, document.format(), document.layout())?;
@@ -129,16 +127,9 @@ pub fn decrypt(
     verify_mac(&subkeys.mac_key, &envelope)?;
 
     let cipher = XChaCha20Poly1305::new((&subkeys.leaf_key).into());
-    let mut raw_scalars = BTreeMap::new();
-    let root = decrypt_node(
-        &cipher,
-        expected_format,
-        envelope.data(),
-        &NodePath::root(),
-        &mut raw_scalars,
-    )?;
+    let root = decrypt_node(&cipher, expected_format, envelope.data(), &NodePath::root())?;
     let layout = decrypt_layout(&cipher, expected_format, envelope.layout_ciphertext())?;
-    let document = SourceDocument::with_raw_scalars(expected_format, root, layout, raw_scalars);
+    let document = SourceDocument::new(expected_format, root, layout);
     Ok((document, dek, envelope))
 }
 
@@ -155,7 +146,7 @@ pub(crate) fn decrypt_source(
 /// Incrementally updates an existing ciphertext envelope to match `desired`,
 /// reusing the existing data key and preserving every unchanged leaf and layout
 /// token byte-for-byte.
-pub fn edit_existing(
+pub(crate) fn edit_existing(
     baseline: &[u8],
     desired: &SourceDocument,
     identities: &[age::pq::Identity],
@@ -176,7 +167,6 @@ pub fn edit_existing(
         desired.format(),
         desired.root(),
         &NodePath::root(),
-        desired.raw_scalars(),
         Some(&reuse),
     )?;
     let layout = if desired.layout() == existing_doc.layout() {
@@ -200,7 +190,7 @@ pub fn edit_existing(
 
 /// Rewraps an envelope's existing data key to match `target` recipients without
 /// touching any encrypted data leaf, layout token, or envelope MAC.
-pub fn rewrap(
+pub(crate) fn rewrap(
     baseline: &[u8],
     expected_format: SourceFormat,
     target: &AgeRecipientPolicy,
@@ -235,7 +225,7 @@ pub fn rewrap(
 
 /// Decrypts an existing envelope and re-encrypts its entire content under a
 /// fresh random data key for `target` recipients.
-pub fn rotate(
+pub(crate) fn rotate(
     baseline: &[u8],
     expected_format: SourceFormat,
     target: &AgeRecipientPolicy,
@@ -255,7 +245,6 @@ fn encrypt_node(
     format: SourceFormat,
     node: &Node,
     path: &NodePath,
-    raw_scalars: &BTreeMap<NodePath, RawScalar>,
     existing: Option<&ExistingState<'_>>,
 ) -> Result<EncryptedNode> {
     match node {
@@ -265,7 +254,7 @@ fn encrypt_node(
                 let child_path = path.child_key(key);
                 out.insert(
                     key.clone(),
-                    encrypt_node(cipher, format, value, &child_path, raw_scalars, existing)?,
+                    encrypt_node(cipher, format, value, &child_path, existing)?,
                 );
             }
             Ok(EncryptedNode::Mapping(out))
@@ -274,42 +263,29 @@ fn encrypt_node(
             let mut out = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
                 let child_path = path.child_index(index);
-                out.push(encrypt_node(
-                    cipher,
-                    format,
-                    item,
-                    &child_path,
-                    raw_scalars,
-                    existing,
-                )?);
+                out.push(encrypt_node(cipher, format, item, &child_path, existing)?);
             }
             Ok(EncryptedNode::Sequence(out))
         }
-        Node::Scalar(scalar) => {
-            let desired_raw = raw_scalars
-                .get(path)
-                .and_then(|entry| entry.preserved_raw(scalar));
+        Node::Scalar(leaf) => {
             if let Some(state) = existing
                 && state
                     .doc
                     .root()
                     .at_path(path)
-                    .and_then(Node::scalar)
-                    .is_some_and(|prev| prev == scalar)
-                && state.doc.preserved_raw(path, scalar) == desired_raw
+                    .and_then(Node::leaf)
+                    .is_some_and(|prev| prev == leaf)
                 && let Some(token) = state.leaves.get(&path.canonical_key())
             {
                 return Ok(EncryptedNode::Leaf(token.clone()));
             }
-            let plaintext = encode_scalar(scalar, desired_raw)
+            let plaintext = encode_scalar(leaf.scalar(), leaf.raw())
                 .map_err(|error| GitveilError::new(ErrorCategory::Integrity, error.to_string()))?;
             let aad = leaf_aad(format, path);
             let token = encrypt_aead(cipher, &plaintext, &aad)?;
             Ok(EncryptedNode::Leaf(token))
         }
-        Node::Tagged { value, .. } => {
-            encrypt_node(cipher, format, value, path, raw_scalars, existing)
-        }
+        Node::Tagged { value, .. } => encrypt_node(cipher, format, value, path, existing),
     }
 }
 
@@ -318,7 +294,6 @@ fn decrypt_node(
     format: SourceFormat,
     node: &EncryptedNode,
     path: &NodePath,
-    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
 ) -> Result<Node> {
     match node {
         EncryptedNode::Mapping(entries) => {
@@ -327,7 +302,7 @@ fn decrypt_node(
                 let child_path = path.child_key(key);
                 out.insert(
                     key.clone(),
-                    decrypt_node(cipher, format, value, &child_path, raw_scalars)?,
+                    decrypt_node(cipher, format, value, &child_path)?,
                 );
             }
             Ok(Node::Mapping(out))
@@ -336,13 +311,7 @@ fn decrypt_node(
             let mut out = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
                 let child_path = path.child_index(index);
-                out.push(decrypt_node(
-                    cipher,
-                    format,
-                    item,
-                    &child_path,
-                    raw_scalars,
-                )?);
+                out.push(decrypt_node(cipher, format, item, &child_path)?);
             }
             Ok(Node::Sequence(out))
         }
@@ -353,10 +322,7 @@ fn decrypt_node(
                 .map_err(|_| GitveilError::new(ErrorCategory::Integrity, "invalid leaf payload"));
             plaintext.zeroize();
             let (scalar, raw_source) = decoded?;
-            if let Some(raw_text) = raw_source {
-                raw_scalars.insert(path.clone(), RawScalar::new(raw_text, scalar.clone()));
-            }
-            Ok(Node::Scalar(scalar))
+            Ok(Node::Scalar(Leaf::with_raw(scalar, raw_source)))
         }
     }
 }

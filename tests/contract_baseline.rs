@@ -1,5 +1,5 @@
 use base64::Engine as _;
-use gitveil::baseline::{BaselineRecord, CipherSummary, unit_view};
+use gitveil::baseline::{BaselineRecord, CipherSummary};
 use gitveil::config::SourceFormat;
 use gitveil::envelope::{CiphertextEnvelope, ENVELOPE_CIPHER, ENVELOPE_VERSION, RECIPIENT_SCHEME};
 use gitveil::source::parse;
@@ -19,8 +19,8 @@ fn token(seed: u8) -> String {
     )
 }
 
-fn envelope(leaf_a: u8, leaf_b: u8, layout: u8) -> CiphertextEnvelope {
-    let text = serde_json::json!({
+fn envelope_json(leaf_a: u8, leaf_b: u8, layout: u8) -> Vec<u8> {
+    serde_json::json!({
         "version": ENVELOPE_VERSION,
         "format": "dotenv",
         "cipher": ENVELOPE_CIPHER,
@@ -38,72 +38,53 @@ fn envelope(leaf_a: u8, leaf_b: u8, layout: u8) -> CiphertextEnvelope {
         "layout": token(layout),
         "mac": "0".repeat(64)
     })
-    .to_string();
-    CiphertextEnvelope::parse(text.as_bytes(), SourceFormat::Dotenv).expect("envelope")
+    .to_string()
+    .into_bytes()
 }
 
-fn summary() -> CipherSummary {
-    CipherSummary::from_envelope(&envelope(1, 2, 3))
+fn envelope(leaf_a: u8, leaf_b: u8, layout: u8) -> CiphertextEnvelope {
+    CiphertextEnvelope::parse(&envelope_json(leaf_a, leaf_b, layout), SourceFormat::Dotenv)
+        .expect("envelope")
 }
 
 #[test]
-fn capture_answers_key_and_layout_equivalence() {
-    let base = document(&format!("# comment\nA={CANARY}\nB=two\n"));
-    let record = BaselineRecord::capture(&base, &summary(), SALT);
+fn plain_side_diff_distinguishes_key_attached_comments_from_file_headers_and_trailers() {
+    let base = document(&format!("# header\n\n# for A\nA={CANARY}\nB=two\n"));
+    let record = BaselineRecord::capture(&base, &envelope_json(1, 2, 3), SALT).expect("capture");
 
-    // Unchanged document matches everywhere.
-    let same = document(&format!("# comment\nA={CANARY}\nB=two\n"));
-    assert_eq!(
-        record.unit_matches("A", unit_view(&same, "A").as_ref()),
-        Some(true)
-    );
-    assert_eq!(
-        record.unit_matches("B", unit_view(&same, "B").as_ref()),
-        Some(true)
-    );
-    assert!(record.residual_layout_matches(&same));
+    // Unchanged document has an empty plain diff.
+    let same = document(&format!("# header\n\n# for A\nA={CANARY}\nB=two\n"));
+    assert!(record.diff_plain(&same).is_empty());
 
-    // A changed value is detected per unit.
-    let changed = document("# comment\nA=changed\nB=two\n");
-    assert_eq!(
-        record.unit_matches("A", unit_view(&changed, "A").as_ref()),
-        Some(false)
-    );
-    assert_eq!(
-        record.unit_matches("B", unit_view(&changed, "B").as_ref()),
-        Some(true)
-    );
+    // Editing a key's value or its attached comment marks only that key.
+    let value_changed = document("# header\n\n# for A\nA=changed\nB=two\n");
+    let diff = record.diff_plain(&value_changed);
+    assert_eq!(diff.changed, vec!["A".to_owned()]);
+    assert!(!diff.layout_changed);
 
-    // A comment attached to a key belongs to that key's unit.
-    let comment_changed = document(&format!("# different comment\nA={CANARY}\nB=two\n"));
-    assert_eq!(
-        record.unit_matches("A", unit_view(&comment_changed, "A").as_ref()),
-        Some(false)
-    );
-    assert!(record.residual_layout_matches(&comment_changed));
+    let attached_changed = document(&format!("# header\n\n# other for A\nA={CANARY}\nB=two\n"));
+    let diff = record.diff_plain(&attached_changed);
+    assert_eq!(diff.changed, vec!["A".to_owned()]);
+    assert!(!diff.layout_changed);
 
-    // A trailing file comment is residual layout, not any key's unit.
-    let tail_changed = document(&format!("# comment\nA={CANARY}\nB=two\n# tail\n"));
-    assert_eq!(
-        record.unit_matches("A", unit_view(&tail_changed, "A").as_ref()),
-        Some(true)
-    );
-    assert!(!record.residual_layout_matches(&tail_changed));
+    // Editing the blank-line-separated file header or trailing comment marks residual layout only.
+    let header_changed = document(&format!("# edited header\n\n# for A\nA={CANARY}\nB=two\n"));
+    let diff = record.diff_plain(&header_changed);
+    assert!(diff.changed.is_empty());
+    assert!(diff.layout_changed);
 
-    // Unknown keys answer None so callers can distinguish additions.
-    assert_eq!(
-        record.unit_matches("NEW", unit_view(&changed, "NEW").as_ref()),
-        None
-    );
-    assert!(!record.has_key("NEW"));
-    assert!(record.has_key("A"));
+    let tail_changed = document(&format!("# header\n\n# for A\nA={CANARY}\nB=two\n# tail\n"));
+    let diff = record.diff_plain(&tail_changed);
+    assert!(diff.changed.is_empty());
+    assert!(diff.layout_changed);
 }
 
 #[test]
 fn digests_are_salt_dependent_and_leak_no_values() {
     let base = document(&format!("A={CANARY}\n"));
-    let record = BaselineRecord::capture(&base, &summary(), SALT);
-    let other_salt = BaselineRecord::capture(&base, &summary(), [9; 32]);
+    let env_bytes = envelope_json(1, 2, 3);
+    let record = BaselineRecord::capture(&base, &env_bytes, SALT).expect("capture");
+    let other_salt = BaselineRecord::capture(&base, &env_bytes, [9; 32]).expect("capture");
 
     let serialized = record.to_json().expect("serialize");
     let text = String::from_utf8(serialized.clone()).expect("utf-8");
@@ -113,10 +94,8 @@ fn digests_are_salt_dependent_and_leak_no_values() {
     );
 
     let restored = BaselineRecord::from_json(&serialized).expect("round trip");
-    assert_eq!(
-        restored.unit_matches("A", unit_view(&base, "A").as_ref()),
-        Some(true)
-    );
+    assert!(restored.diff_plain(&base).is_empty());
+    assert_eq!(restored.base_envelope(), env_bytes.as_slice());
 
     let foreign = other_salt.to_json().expect("serialize");
     assert_ne!(
@@ -126,21 +105,19 @@ fn digests_are_salt_dependent_and_leak_no_values() {
 }
 
 #[test]
-fn cipher_side_diff_detects_unit_changes_without_decryption() {
+fn cipher_side_diff_derives_directly_from_recorded_envelope_without_decryption() {
     let base = document("A=1\nB=2\n");
-    let record = BaselineRecord::capture(&base, &summary(), SALT);
+    let record = BaselineRecord::capture(&base, &envelope_json(1, 2, 3), SALT).expect("capture");
 
     let same = CipherSummary::from_envelope(&envelope(1, 2, 3));
     assert!(record.diff_cipher(&same).is_empty());
 
-    // One leaf re-encrypted: only that unit reports as changed.
     let changed = CipherSummary::from_envelope(&envelope(9, 2, 3));
     let diff = record.diff_cipher(&changed);
     assert_eq!(diff.changed, vec!["A".to_owned()]);
     assert!(diff.added.is_empty() && diff.removed.is_empty());
     assert!(!diff.layout_changed);
 
-    // Layout ciphertext changed: reported as a layout change.
     let layout = CipherSummary::from_envelope(&envelope(1, 2, 8));
     assert!(record.diff_cipher(&layout).layout_changed);
 }
@@ -148,64 +125,49 @@ fn cipher_side_diff_detects_unit_changes_without_decryption() {
 #[test]
 fn plain_side_diff_reports_changed_added_and_removed_keys() {
     let base = document("A=1\nB=2\n");
-    let record = BaselineRecord::capture(&base, &summary(), SALT);
+    let record = BaselineRecord::capture(&base, &envelope_json(1, 2, 3), SALT).expect("capture");
     let current = document("A=changed\nC=new\n");
     let diff = record.diff_plain(&current);
     assert_eq!(diff.changed, vec!["A".to_owned()]);
     assert_eq!(diff.added, vec!["C".to_owned()]);
     assert_eq!(diff.removed, vec!["B".to_owned()]);
-    assert!(
-        !diff.layout_changed,
-        "per-key changes must not count as residual layout drift"
-    );
+    assert!(!diff.layout_changed);
 }
 
 #[test]
-fn corrupt_serialized_records_are_rejected() {
+fn corrupt_records_salts_and_envelopes_are_rejected() {
     assert!(BaselineRecord::from_json(b"not json").is_err());
     assert!(BaselineRecord::from_json(br#"{"version":99}"#).is_err());
-}
+    assert!(BaselineRecord::capture(&document("A=1\n"), b"not an envelope", SALT).is_err());
 
-// A record whose salt does not decode to the 32 bytes every digest was
-// computed with cannot arbitrate anything; it must be rejected at parse time
-// instead of silently mismatching (or matching) every digest.
-#[test]
-fn records_with_a_corrupt_salt_are_rejected() {
-    let with_salt = |salt: &str| {
-        format!(
-            r#"{{"version":2,"salt":"{salt}","keys":{{}},"layout":"","cipher_units":{{}},"cipher_layout":""}}"#
-        )
+    let valid_env = String::from_utf8(envelope_json(1, 2, 3)).expect("utf8");
+    let make = |salt: &str, env: &str| {
+        serde_json::json!({
+            "version": 2,
+            "salt": salt,
+            "keys": {},
+            "layout": "",
+            "envelope": env,
+        })
+        .to_string()
+        .into_bytes()
     };
-    assert!(
-        BaselineRecord::from_json(with_salt("zz").as_bytes()).is_err(),
-        "non-hexadecimal salt must be rejected"
-    );
-    assert!(
-        BaselineRecord::from_json(with_salt("abcd").as_bytes()).is_err(),
-        "a salt that is not 32 bytes must be rejected"
-    );
-    let valid = hex::encode([7_u8; 32]);
-    assert!(BaselineRecord::from_json(with_salt(&valid).as_bytes()).is_ok());
+    let valid_salt = hex::encode([7_u8; 32]);
+    assert!(BaselineRecord::from_json(&make("zz", &valid_env)).is_err());
+    assert!(BaselineRecord::from_json(&make("abcd", &valid_env)).is_err());
+    assert!(BaselineRecord::from_json(&make(&valid_salt, "corrupt")).is_err());
+    assert!(BaselineRecord::from_json(&make(&valid_salt, &valid_env)).is_ok());
 }
 
 #[test]
 fn non_mapping_roots_fall_back_to_a_whole_document_unit() {
     let base = parse(SourceFormat::Json, b"[1, 2, 3]").expect("sequence document");
-    let record = BaselineRecord::capture(&base, &summary(), SALT);
+    let record = BaselineRecord::capture(&base, &envelope_json(1, 2, 3), SALT).expect("capture");
     let same = parse(SourceFormat::Json, b"[1, 2, 3]").expect("sequence document");
     let changed = parse(SourceFormat::Json, b"[1, 2, 4]").expect("sequence document");
+    assert!(record.diff_plain(&same).is_empty());
     assert_eq!(
-        record.unit_matches(
-            BaselineRecord::ROOT_UNIT,
-            unit_view(&same, BaselineRecord::ROOT_UNIT).as_ref()
-        ),
-        Some(true)
-    );
-    assert_eq!(
-        record.unit_matches(
-            BaselineRecord::ROOT_UNIT,
-            unit_view(&changed, BaselineRecord::ROOT_UNIT).as_ref()
-        ),
-        Some(false)
+        record.diff_plain(&changed).changed,
+        vec![BaselineRecord::ROOT_UNIT.to_owned()]
     );
 }

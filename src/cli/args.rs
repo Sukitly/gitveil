@@ -173,6 +173,12 @@ pub(super) enum PolicyCommand {
         #[arg(value_name = "POLICY")]
         name: String,
     },
+    /// Locally approve a recipient policy's current recipient set for first seal
+    Trust {
+        /// Policy name to approve locally
+        #[arg(value_name = "POLICY")]
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]

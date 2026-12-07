@@ -9,7 +9,7 @@ fn map(entries: &[(&str, &str)]) -> Node {
             .map(|(key, value)| {
                 (
                     (*key).to_owned(),
-                    Node::Scalar(Scalar::String((*value).to_owned())),
+                    Node::scalar_value(Scalar::String((*value).to_owned())),
                 )
             })
             .collect::<IndexMap<_, _>>(),
@@ -98,9 +98,9 @@ fn merge_conflicts_on_same_key_delete_modify_and_changed_array() {
         MergeResult::Conflict(_)
     ));
 
-    let base_array = Node::Sequence(vec![Node::Scalar(Scalar::String("base".into()))]);
-    let ours_array = Node::Sequence(vec![Node::Scalar(Scalar::String("ours".into()))]);
-    let theirs_array = Node::Sequence(vec![Node::Scalar(Scalar::String("theirs".into()))]);
+    let base_array = Node::Sequence(vec![Node::scalar_value(Scalar::String("base".into()))]);
+    let ours_array = Node::Sequence(vec![Node::scalar_value(Scalar::String("ours".into()))]);
+    let theirs_array = Node::Sequence(vec![Node::scalar_value(Scalar::String("theirs".into()))]);
     assert!(matches!(
         merge(&base_array, &ours_array, &theirs_array),
         MergeResult::Conflict(_)

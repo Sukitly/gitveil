@@ -54,15 +54,15 @@ impl<'de> Visitor<'de> for NodeVisitor {
     }
 
     fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(Node::Scalar(Scalar::Bool(value)))
+        Ok(Node::scalar_value(Scalar::Bool(value)))
     }
 
     fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-        Ok(Node::Scalar(Scalar::Integer(value.to_string())))
+        Ok(Node::scalar_value(Scalar::Integer(value.to_string())))
     }
 
     fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(Node::Scalar(Scalar::Integer(value.to_string())))
+        Ok(Node::scalar_value(Scalar::Integer(value.to_string())))
     }
 
     fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
@@ -72,26 +72,26 @@ impl<'de> Visitor<'de> for NodeVisitor {
         if !value.is_finite() {
             return Err(E::custom("non-finite floats are not supported"));
         }
-        Ok(Node::Scalar(Scalar::Float(value.to_string())))
+        Ok(Node::scalar_value(Scalar::Float(value.to_string())))
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
     where
         E: de::Error,
     {
-        Ok(Node::Scalar(Scalar::String(value.to_owned())))
+        Ok(Node::scalar_value(Scalar::String(value.to_owned())))
     }
 
     fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-        Ok(Node::Scalar(Scalar::String(value)))
+        Ok(Node::scalar_value(Scalar::String(value)))
     }
 
     fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(Node::Scalar(Scalar::Null))
+        Ok(Node::scalar_value(Scalar::Null))
     }
 
     fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(Node::Scalar(Scalar::Null))
+        Ok(Node::scalar_value(Scalar::Null))
     }
 
     fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
@@ -122,7 +122,7 @@ impl<'de> Visitor<'de> for NodeVisitor {
                 if mapping.next_key::<String>()?.is_some() {
                     return Err(A::Error::custom("invalid JSON number representation"));
                 }
-                return Ok(Node::Scalar(number_scalar(&number)));
+                return Ok(Node::scalar_value(number_scalar(&number)));
             }
             let path = self.path.child_key(&key);
             if values.contains_key(&key) {

@@ -1,12 +1,9 @@
-use std::collections::BTreeMap;
-
 use serde::de::DeserializeSeed;
 use yaml_edit::{Mapping, YamlFile, YamlNode};
 
 use super::strict::NodeSeed;
 use super::{
-    Layout, LineEnding, Node, NodePath, Placeholder, RawScalar, Scalar, SourceDocument,
-    SourceError, Template,
+    Layout, LineEnding, Node, NodePath, Placeholder, Scalar, SourceDocument, SourceError, Template,
 };
 use crate::config::SourceFormat;
 
@@ -25,7 +22,7 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
     }
     let document_count = documents.len();
     let root = match document_count {
-        0 => Node::Scalar(Scalar::Null),
+        0 => Node::scalar_value(Scalar::Null),
         1 => documents.remove(0),
         _ => Node::Sequence(documents),
     };
@@ -42,29 +39,24 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
         }
     }
     let mut placeholders = Vec::with_capacity(replacements.len());
-    let mut raw_scalars = BTreeMap::new();
     for replacement in replacements {
-        if let Some(scalar) = root.at_path(&replacement.path).and_then(Node::scalar) {
+        if let Some(leaf) = root.at_path_mut(&replacement.path).and_then(Node::leaf_mut) {
             let default_rendered = body.find(&replacement.token).and_then(|token_start| {
-                render_scalar_in_context(&Node::Scalar(scalar.clone()), &body, token_start, None)
-                    .ok()
+                render_scalar_in_context(
+                    &Node::scalar_value(leaf.scalar().clone()),
+                    &body,
+                    token_start,
+                )
+                .ok()
             });
             if default_rendered.as_deref() != Some(replacement.raw_source.as_str()) {
-                raw_scalars.insert(
-                    replacement.path.clone(),
-                    RawScalar::new(replacement.raw_source, scalar.clone()),
-                );
+                leaf.set_raw(replacement.raw_source);
             }
         }
         placeholders.push(Placeholder::new(replacement.token, replacement.path));
     }
     layout.set_template(Template::new(body, placeholders));
-    Ok(SourceDocument::with_raw_scalars(
-        SourceFormat::Yaml,
-        root,
-        layout,
-        raw_scalars,
-    ))
+    Ok(SourceDocument::new(SourceFormat::Yaml, root, layout))
 }
 
 pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError> {
@@ -77,16 +69,14 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
 
     let exact_match = template_matches_structure(template, document.root());
     if exact_match {
-        let output =
-            substitute_single_pass(template, document.root(), document.raw_scalars(), false)?;
+        let output = substitute_single_pass(template, document.root(), false)?;
         return Ok(document.layout().line_ending().apply(&output).into_bytes());
     }
 
     // Structural change (e.g. concurrent key addition or deletion): substitute
     // surviving placeholders into a valid CST, then reconcile the mapping via
     // `yaml-edit` to preserve existing comments and formatting.
-    let populated =
-        substitute_single_pass(template, document.root(), document.raw_scalars(), true)?;
+    let populated = substitute_single_pass(template, document.root(), true)?;
     let syntax = populated
         .parse::<YamlFile>()
         .map_err(|error| generate_error(error.to_string()))?;
@@ -117,7 +107,7 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
 }
 
 fn template_matches_structure(template: &Template, root: &Node) -> bool {
-    if template.placeholders().is_empty() && matches!(root, Node::Scalar(Scalar::Null)) {
+    if template.placeholders().is_empty() && matches!(root.scalar(), Some(Scalar::Null)) {
         return true;
     }
     let mut leaf_count = 0_usize;
@@ -155,7 +145,6 @@ fn count_leaves(node: &Node, count: &mut usize) {
 fn substitute_single_pass(
     template: &Template,
     root: &Node,
-    raw_scalars: &BTreeMap<NodePath, RawScalar>,
     allow_missing: bool,
 ) -> Result<String, SourceError> {
     let body = template.body();
@@ -165,19 +154,13 @@ fn substitute_single_pass(
             return Err(SourceError::LayoutMismatch(placeholder.path().clone()));
         };
         let end = start + placeholder.token().len();
-        let raw_entry = raw_scalars.get(placeholder.path());
         let replacement = match root.at_path(placeholder.path()) {
-            Some(node) => match node.scalar() {
-                Some(scalar) => {
-                    if let Some(raw) = raw_entry.and_then(|entry| entry.preserved_raw(scalar)) {
+            Some(node) => match node.leaf() {
+                Some(leaf) => {
+                    if let Some(raw) = leaf.raw() {
                         raw.to_owned()
                     } else {
-                        render_scalar_in_context(
-                            node,
-                            body,
-                            start,
-                            raw_entry.map(RawScalar::raw_source),
-                        )?
+                        render_scalar_in_context(node, body, start)?
                     }
                 }
                 None if allow_missing => "null".to_owned(),
@@ -465,13 +448,11 @@ fn render_scalar_in_context(
     node: &Node,
     body: &str,
     token_start: usize,
-    original_raw: Option<&str>,
 ) -> Result<String, SourceError> {
     if let Some(Scalar::String(text) | Scalar::DateTime(text)) = node.scalar() {
         if text.contains('\n') || text.contains('\r') {
             let in_flow = is_in_flow_context(body, token_start);
-            let prefer_literal_block = original_raw.is_none_or(|raw| raw.starts_with('|'));
-            if !in_flow && prefer_literal_block && can_render_literal_block(text) {
+            if !in_flow && can_render_literal_block(text) {
                 let base_indent = line_leading_spaces(body, token_start);
                 return Ok(render_literal_block_scalar(text, base_indent + 2));
             }
@@ -629,22 +610,24 @@ fn to_yaml_value(node: &Node) -> Result<yaml_serde::Value, SourceError> {
             .map(to_yaml_value)
             .collect::<Result<Vec<_>, _>>()
             .map(yaml_serde::Value::Sequence),
-        Node::Scalar(Scalar::String(value) | Scalar::DateTime(value)) => {
-            Ok(yaml_serde::Value::String(value.clone()))
-        }
-        Node::Scalar(Scalar::Integer(value)) => value
-            .parse::<i64>()
-            .map(yaml_serde::Number::from)
-            .or_else(|_| value.parse::<u64>().map(yaml_serde::Number::from))
-            .map(yaml_serde::Value::Number)
-            .map_err(|error| generate_error(error.to_string())),
-        Node::Scalar(Scalar::Float(value)) => value
-            .parse::<f64>()
-            .map(yaml_serde::Number::from)
-            .map(yaml_serde::Value::Number)
-            .map_err(|error| generate_error(error.to_string())),
-        Node::Scalar(Scalar::Bool(value)) => Ok(yaml_serde::Value::Bool(*value)),
-        Node::Scalar(Scalar::Null) => Ok(yaml_serde::Value::Null),
+        Node::Scalar(leaf) => match leaf.scalar() {
+            Scalar::String(value) | Scalar::DateTime(value) => {
+                Ok(yaml_serde::Value::String(value.clone()))
+            }
+            Scalar::Integer(value) => value
+                .parse::<i64>()
+                .map(yaml_serde::Number::from)
+                .or_else(|_| value.parse::<u64>().map(yaml_serde::Number::from))
+                .map(yaml_serde::Value::Number)
+                .map_err(|error| generate_error(error.to_string())),
+            Scalar::Float(value) => value
+                .parse::<f64>()
+                .map(yaml_serde::Number::from)
+                .map(yaml_serde::Value::Number)
+                .map_err(|error| generate_error(error.to_string())),
+            Scalar::Bool(value) => Ok(yaml_serde::Value::Bool(*value)),
+            Scalar::Null => Ok(yaml_serde::Value::Null),
+        },
         Node::Tagged { tag, value } => Ok(yaml_serde::Value::Tagged(Box::new(
             yaml_serde::value::TaggedValue {
                 tag: yaml_serde::value::Tag::new(tag),

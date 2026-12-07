@@ -27,13 +27,6 @@ pub struct Change {
 }
 
 impl Change {
-    pub(crate) const fn modified(path: NodePath) -> Self {
-        Self {
-            path,
-            kind: ChangeKind::Modified,
-        }
-    }
-
     pub fn path(&self) -> &NodePath {
         &self.path
     }

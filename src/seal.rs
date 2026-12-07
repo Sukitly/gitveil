@@ -1,14 +1,17 @@
-//! `gitveil seal`: plaintext → incremental post-quantum ciphertext.
+//! `gitveil seal`: plaintext -> incremental post-quantum ciphertext.
 
-use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
+use std::collections::HashSet;
+
+use crate::baseline::CipherSummary;
 use crate::crypto;
-use crate::envelope::{CiphertextEnvelope, ciphertext_has_conflict_markers};
+use crate::envelope::CiphertextEnvelope;
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::recipient::RecipientSetDiff;
 use crate::source::{SourceDocument, parse};
-use crate::workspace::Workspace;
+use crate::sync::{CiphertextState, PairSnapshot, PairSyncState, PlaintextState, classify_pair};
+use crate::workspace::{PlaintextProtection, Workspace, sha256_hex};
 
 mod plan;
 
@@ -34,25 +37,44 @@ pub(crate) fn seal(
 ) -> Result<Vec<SealReport>> {
     let entries = workspace.entries(paths, profile)?;
     let _lock = workspace.lock()?;
+    let managed_paths: Vec<ManagedPath> = entries.iter().map(|e| e.path().clone()).collect();
+    let cipher_paths: Vec<ManagedPath> = entries
+        .iter()
+        .map(ResolvedManifestEntry::ciphertext_path)
+        .collect();
+    let protection = workspace.probe_plaintext_protection(&managed_paths)?;
+    let unmerged = workspace
+        .repository()
+        .map(|repository| repository.unmerged_paths(&cipher_paths))
+        .transpose()?
+        .unwrap_or_default();
     let identities = workspace.identities();
-    let store = workspace.baseline_store();
     Ok(entries
         .into_iter()
         .map(|entry| SealReport {
             path: entry.path().clone(),
-            result: seal_entry(workspace, identities.as_deref(), store.as_ref(), &entry),
+            result: seal_entry(
+                workspace,
+                &protection,
+                &unmerged,
+                identities.as_deref(),
+                &entry,
+            ),
         })
         .collect())
 }
 
 fn seal_entry(
     workspace: &Workspace,
+    protection: &PlaintextProtection,
+    unmerged: &HashSet<ManagedPath>,
     identities: std::result::Result<&[age::pq::Identity], &GitveilError>,
-    store: Option<&BaselineStore>,
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<SealOutcome> {
     let path = entry.path();
     let cipher_path = entry.ciphertext_path();
+    protection.ensure(path)?;
+
     let plaintext = workspace.read(path)?.ok_or_else(|| {
         GitveilError::configuration(format!(
             "plaintext {path} is missing; run gitveil open or remove the manifest entry"
@@ -67,81 +89,145 @@ fn seal_entry(
     }
     let desired = parse(entry.format(), &plaintext)
         .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?;
-    let baseline_bytes = workspace.read(&cipher_path)?;
-    if let Some(bytes) = &baseline_bytes
-        && ciphertext_has_conflict_markers(bytes)
-    {
-        return Err(GitveilError::new(
-            ErrorCategory::Conflict,
-            format!("{cipher_path} contains merge conflict markers; run gitveil resolve first"),
-        ));
-    }
-    let baseline_envelope = baseline_bytes
-        .as_deref()
-        .map(|bytes| {
-            let envelope = CiphertextEnvelope::parse_any(bytes)
-                .map_err(|error| GitveilError::ciphertext(&cipher_path, &error.to_string()))?;
-            if envelope.format() != entry.format() {
-                return Err(GitveilError::configuration(format!(
-                    "{cipher_path} carries format {} but the manifest declares {}",
-                    envelope.format(),
-                    entry.format()
-                )));
-            }
-            Ok(envelope)
-        })
-        .transpose()?;
+
+    let existing = workspace.read_ciphertext_envelope(entry)?;
+
     // Seal is a data command and never changes authorization: any recipient
-    // drift fails closed here, keyless, before any decryption or effect.
-    // Authorization changes only through `gitveil recipient add/remove`.
-    match &baseline_envelope {
-        Some(envelope) => {
-            let drift = entry.recipient_policy().diff(envelope.age_recipients());
-            if !drift.is_empty() {
-                return Err(recipient_drift_error(&cipher_path, entry, drift));
-            }
+    // drift fails closed keyless before decryption. On a first seal, require
+    // both sibling ciphertext alignment and explicit local policy trust.
+    if let Some((_, envelope)) = &existing {
+        let drift = entry.recipient_policy().diff(envelope.age_recipients());
+        if !drift.is_empty() {
+            return Err(recipient_drift_error(&cipher_path, entry, drift));
         }
-        // A first seal has no envelope to anchor authorization, so the
-        // policy's other existing ciphertexts serve as the anchor: drift
-        // there blocks encrypting new files to a possibly tampered policy.
-        None => ensure_policy_ciphertexts_aligned(workspace, entry)?,
+    } else {
+        ensure_policy_ciphertexts_aligned(workspace, entry)?;
+        workspace.ensure_policy_trusted(entry.recipient_policy())?;
     }
 
     let identities =
         identities.map_err(|error| GitveilError::new(error.category(), error.to_string()))?;
 
-    // The incremental edit path requires decrypting the existing ciphertext,
-    // so an unavailable identity fails here without touching any file; seal
-    // never blindly rebuilds ciphertext it cannot read.
-    let baseline_document = baseline_bytes
-        .as_deref()
-        .map(|bytes| crypto::decrypt_source(identities, bytes, entry.format()))
+    // Decrypt existing ciphertext when present; seal never blindly rebuilds
+    // ciphertext it cannot read.
+    let remote_doc = existing
+        .as_ref()
+        .map(|(bytes, _)| crypto::decrypt_source(identities, bytes, entry.format()))
         .transpose()?;
-    let action = plan_seal(&desired, baseline_document.as_ref());
 
-    let baseline_ciphertext = || {
-        baseline_bytes.as_deref().ok_or_else(|| {
-            GitveilError::new(
-                ErrorCategory::Integrity,
-                "seal plan disagrees with baseline presence",
-            )
-        })
-    };
+    // Enforce the unified synchronization state machine so seal cannot silently
+    // overwrite un-opened remote ciphertext updates.
+    if let Some((bytes, envelope)) = &existing {
+        ensure_sync_ready(
+            workspace,
+            entry,
+            &desired,
+            (bytes, envelope, unmerged.contains(&cipher_path)),
+            remote_doc.as_ref(),
+            identities,
+        )?;
+    }
+
+    let action = plan_seal(&desired, remote_doc.as_ref());
     let ciphertext = match action {
         SealAction::EncryptNew => crypto::encrypt_new(&desired, entry.recipient_policy())?,
         SealAction::PreserveBaseline => {
-            // Aligned and semantically unchanged: byte-idempotent.
-            update_baseline(store, entry, &desired, baseline_ciphertext()?)?;
+            let (bytes, _) = existing.as_ref().ok_or_else(|| {
+                GitveilError::new(
+                    ErrorCategory::Integrity,
+                    "seal plan disagrees with baseline presence",
+                )
+            })?;
+            workspace.record_baseline(path, &desired, bytes)?;
             return Ok(SealOutcome::Unchanged);
         }
         SealAction::EditExisting => {
-            crypto::edit_existing(baseline_ciphertext()?, &desired, identities)?
+            let (bytes, _) = existing.as_ref().ok_or_else(|| {
+                GitveilError::new(
+                    ErrorCategory::Integrity,
+                    "seal plan disagrees with baseline presence",
+                )
+            })?;
+            crypto::edit_existing(bytes, &desired, identities)?
         }
     };
+
     verify_result(identities, &ciphertext, &desired, entry)?;
     workspace.write_ciphertext(&cipher_path, &ciphertext)?;
-    update_baseline(store, entry, &desired, &ciphertext)?;
+    workspace.record_baseline(path, &desired, &ciphertext)?;
     Ok(SealOutcome::Sealed)
+}
+
+fn ensure_sync_ready(
+    workspace: &Workspace,
+    entry: &ResolvedManifestEntry<'_>,
+    desired: &SourceDocument,
+    existing: (&[u8], &CiphertextEnvelope, bool),
+    remote_doc: Option<&SourceDocument>,
+    identities: &[age::pq::Identity],
+) -> Result<()> {
+    let (existing_bytes, existing_envelope, is_unmerged) = existing;
+    let path = entry.path();
+    let cipher_path = entry.ciphertext_path();
+    let summary = CipherSummary::from_envelope(existing_envelope);
+    let bytes_sha256 = sha256_hex(existing_bytes);
+    let index_conflict = if is_unmerged {
+        Some(workspace.index_conflict_stages(&cipher_path)?)
+    } else {
+        None
+    };
+    let baseline = workspace
+        .baseline_store()
+        .and_then(|store| store.load(path));
+    let base_doc = baseline
+        .as_ref()
+        .and_then(|record| Workspace::decrypt_baseline_doc(record, entry.format(), identities));
+    let state = classify_pair(&PairSnapshot {
+        plaintext: PlaintextState::Parsed(desired),
+        ciphertext: CiphertextState::Valid {
+            summary: &summary,
+            bytes_sha256: &bytes_sha256,
+        },
+        index_conflict: index_conflict.as_ref(),
+        baseline: baseline.as_ref(),
+        decrypted_remote: remote_doc,
+        decrypted_base: base_doc.as_ref(),
+    });
+    if !state.allows_seal(workspace.repository().is_some()) {
+        return Err(seal_blocked_error(path, &cipher_path, state));
+    }
+    Ok(())
+}
+
+fn seal_blocked_error(
+    path: &ManagedPath,
+    cipher_path: &ManagedPath,
+    state: PairSyncState,
+) -> GitveilError {
+    match state {
+        PairSyncState::CiphertextConflicted => GitveilError::new(
+            ErrorCategory::Conflict,
+            format!("{cipher_path} has an unresolved merge conflict; run gitveil resolve first"),
+        ),
+        PairSyncState::RemoteUpdates | PairSyncState::Diverged => GitveilError::new(
+            ErrorCategory::Conflict,
+            format!(
+                "{cipher_path} has remote changes not yet opened into {path}; \
+                 run gitveil open first so remote edits are not overwritten"
+            ),
+        ),
+        PairSyncState::NoBaseline => GitveilError::new(
+            ErrorCategory::Conflict,
+            format!(
+                "{cipher_path} differs from {path} without a synchronized baseline; \
+                 run gitveil open first to reconcile"
+            ),
+        ),
+        _ => GitveilError::new(
+            ErrorCategory::Conflict,
+            format!("{path} cannot be sealed in its current state; run gitveil status"),
+        ),
+    }
 }
 
 fn recipient_drift_error(
@@ -194,25 +280,6 @@ fn ensure_policy_ciphertexts_aligned(
         }
     }
     Ok(())
-}
-
-fn update_baseline(
-    store: Option<&BaselineStore>,
-    entry: &ResolvedManifestEntry<'_>,
-    desired: &SourceDocument,
-    ciphertext: &[u8],
-) -> Result<()> {
-    let Some(store) = store else {
-        return Ok(());
-    };
-    let envelope = CiphertextEnvelope::parse(ciphertext, entry.format())
-        .map_err(|error| GitveilError::ciphertext(entry.path(), &error.to_string()))?;
-    let record = BaselineRecord::capture(
-        desired,
-        &CipherSummary::from_envelope(&envelope),
-        BaselineStore::fresh_salt(),
-    );
-    store.save(entry.path(), &record)
 }
 
 fn verify_result(

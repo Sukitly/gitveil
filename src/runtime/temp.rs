@@ -73,10 +73,13 @@ impl PrivateRuntime {
             let entry = entry.map_err(|error| {
                 GitveilError::io("read runtime entry", Some(self.root.clone()), &error)
             })?;
-            // The operation lock coordinates concurrent processes and the
-            // `state/` directory holds persistent baseline records; neither is
-            // ephemeral scratch.
-            if matches!(entry.file_name().to_str(), Some("operation.lock" | "state")) {
+            // The operation lock coordinates concurrent processes, `state/`
+            // holds persistent baseline records, and `trust.json` holds local
+            // recipient policy approvals; none of these is ephemeral scratch.
+            if matches!(
+                entry.file_name().to_str(),
+                Some("operation.lock" | "state" | "trust.json")
+            ) {
                 continue;
             }
             let path = entry.path();
@@ -130,6 +133,48 @@ impl Drop for RuntimeFile {
             crate::confine::wipe_open_file(self.file.as_file_mut());
         }
     }
+}
+
+/// Atomically persists a private owner-only file (`0o600`) inside an
+/// owner-only directory (`0o700`), syncing both the file and parent directory.
+pub(crate) fn write_private_atomic(
+    directory: &Path,
+    target: &Path,
+    prefix: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    fs::create_dir_all(directory).map_err(|error| {
+        GitveilError::io(
+            "create runtime directory",
+            Some(directory.to_path_buf()),
+            &error,
+        )
+    })?;
+    set_owner_only_directory(directory)?;
+    let mut temp = Builder::new()
+        .prefix(prefix)
+        .tempfile_in(directory)
+        .map_err(|error| {
+            GitveilError::io("create runtime file", Some(directory.to_path_buf()), &error)
+        })?;
+    set_owner_only_file(temp.path())?;
+    temp.as_file_mut()
+        .write_all(bytes)
+        .and_then(|()| temp.as_file_mut().sync_all())
+        .map_err(|error| {
+            GitveilError::io("write runtime file", Some(target.to_path_buf()), &error)
+        })?;
+    temp.persist(target).map_err(|error| {
+        GitveilError::io(
+            "persist runtime file",
+            Some(target.to_path_buf()),
+            &error.error,
+        )
+    })?;
+    if let Ok(dir) = File::open(directory) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -11,6 +11,7 @@ use crate::manifest_document::{
 };
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy, PolicyName};
 use crate::runtime::{PrivateRuntime, acquire_lock};
+use crate::trust::PolicyTrustStore;
 use crate::workspace::Workspace;
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -92,11 +93,13 @@ pub(crate) fn add(current: &Path, name: &str, recipients: &[String]) -> Result<P
             .collect(),
         file_count: 0,
     };
+    let policy_to_approve = policy.clone();
     manifest
         .add_policy(policy)
         .map_err(|error| GitveilError::configuration(error.to_string()))?;
     let candidate = serialize_manifest(&manifest)?;
     publish_if_fresh(root, &preparation, &candidate, "gitveil policy add")?;
+    PolicyTrustStore::new(repository.runtime_path().to_path_buf()).approve(&policy_to_approve)?;
     Ok(summary)
 }
 
@@ -114,5 +117,38 @@ pub(crate) fn remove(current: &Path, name: &str) -> Result<PolicyName> {
         .map_err(|error| GitveilError::configuration(error.to_string()))?;
     let candidate = serialize_manifest(&manifest)?;
     publish_if_fresh(root, &preparation, &candidate, "gitveil policy remove")?;
+    PolicyTrustStore::new(repository.runtime_path().to_path_buf()).revoke(policy_name.as_str())?;
     Ok(policy_name)
+}
+
+pub(crate) fn trust(current: &Path, name: &str) -> Result<PolicySummary> {
+    let workspace = Workspace::discover(current)?;
+    let _lock = workspace.lock()?;
+    let policy_name =
+        PolicyName::new(name).map_err(|error| GitveilError::configuration(error.to_string()))?;
+    let policy = workspace
+        .manifest()
+        .recipient_policy(&policy_name)
+        .ok_or_else(|| {
+            GitveilError::configuration(format!("unknown recipient policy '{policy_name}'"))
+        })?;
+    workspace.approve_policy(policy)?;
+    let file_count = workspace
+        .manifest()
+        .entries()
+        .iter()
+        .filter(|entry| entry.recipient_policy() == &policy_name)
+        .count();
+    Ok(PolicySummary {
+        name: policy_name.as_str().to_owned(),
+        recipients: policy
+            .recipients()
+            .iter()
+            .map(|recipient| RecipientSummary {
+                fingerprint: recipient.fingerprint(),
+                recipient: recipient.as_str().to_owned(),
+            })
+            .collect(),
+        file_count,
+    })
 }

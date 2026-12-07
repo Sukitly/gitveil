@@ -1,11 +1,8 @@
-use std::collections::BTreeMap;
-
 use indexmap::IndexMap;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
 use super::{
-    Layout, LineEnding, Node, NodePath, Placeholder, RawScalar, Scalar, SourceDocument,
-    SourceError, Template,
+    Layout, LineEnding, Node, NodePath, Placeholder, Scalar, SourceDocument, SourceError, Template,
 };
 use crate::config::SourceFormat;
 
@@ -16,15 +13,13 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
             format: SourceFormat::Toml,
             reason: error.to_string(),
         })?;
-    let root = extract_table(syntax.as_table(), &NodePath::root())?;
+    let mut root = extract_table(syntax.as_table(), &NodePath::root())?;
     let mut placeholders = Vec::new();
-    let mut raw_scalars = BTreeMap::new();
     scrub_table(
         syntax.as_table_mut(),
         &NodePath::root(),
-        &root,
+        &mut root,
         &mut placeholders,
-        &mut raw_scalars,
     );
     let mut layout = Layout::new_for_format(
         SourceFormat::Toml,
@@ -32,12 +27,7 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
         input.ends_with('\n'),
     );
     layout.set_template(Template::new(syntax.to_string(), placeholders));
-    Ok(SourceDocument::with_raw_scalars(
-        SourceFormat::Toml,
-        root,
-        layout,
-        raw_scalars,
-    ))
+    Ok(SourceDocument::new(SourceFormat::Toml, root, layout))
 }
 
 pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError> {
@@ -48,12 +38,7 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
         .body()
         .parse::<DocumentMut>()
         .map_err(|error| generate_error(error.to_string()))?;
-    reconcile_table(
-        syntax.as_table_mut(),
-        document.root(),
-        &NodePath::root(),
-        document.raw_scalars(),
-    )?;
+    reconcile_table(syntax.as_table_mut(), document.root(), &NodePath::root())?;
     let mut output = syntax.to_string();
     if !document.layout().trailing_newline() {
         while output.ends_with('\n') {
@@ -92,10 +77,12 @@ fn extract_item(item: &Item, path: &NodePath) -> Result<Node, SourceError> {
 
 fn extract_value(value: &Value, path: &NodePath) -> Result<Node, SourceError> {
     match value {
-        Value::String(formatted) => Ok(Node::Scalar(Scalar::String(formatted.value().clone()))),
-        Value::Integer(formatted) => {
-            Ok(Node::Scalar(Scalar::Integer(formatted.value().to_string())))
-        }
+        Value::String(formatted) => Ok(Node::scalar_value(Scalar::String(
+            formatted.value().clone(),
+        ))),
+        Value::Integer(formatted) => Ok(Node::scalar_value(Scalar::Integer(
+            formatted.value().to_string(),
+        ))),
         Value::Float(formatted) => {
             let raw = *formatted.value();
             if !raw.is_finite() {
@@ -104,10 +91,10 @@ fn extract_value(value: &Value, path: &NodePath) -> Result<Node, SourceError> {
                     reason: "non-finite floats are not supported".to_owned(),
                 });
             }
-            Ok(Node::Scalar(Scalar::Float(raw.to_string())))
+            Ok(Node::scalar_value(Scalar::Float(raw.to_string())))
         }
-        Value::Boolean(formatted) => Ok(Node::Scalar(Scalar::Bool(*formatted.value()))),
-        Value::Datetime(formatted) => Ok(Node::Scalar(Scalar::DateTime(
+        Value::Boolean(formatted) => Ok(Node::scalar_value(Scalar::Bool(*formatted.value()))),
+        Value::Datetime(formatted) => Ok(Node::scalar_value(Scalar::DateTime(
             formatted.value().to_string(),
         ))),
         Value::Array(array) => {
@@ -130,29 +117,27 @@ fn extract_value(value: &Value, path: &NodePath) -> Result<Node, SourceError> {
 fn scrub_table(
     table: &mut Table,
     path: &NodePath,
-    root: &Node,
+    root: &mut Node,
     placeholders: &mut Vec<Placeholder>,
-    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
 ) {
     for (key, item) in table.iter_mut() {
         let child = path.child_key(key.get());
-        scrub_item(item, &child, root, placeholders, raw_scalars);
+        scrub_item(item, &child, root, placeholders);
     }
 }
 
 fn scrub_item(
     item: &mut Item,
     path: &NodePath,
-    root: &Node,
+    root: &mut Node,
     placeholders: &mut Vec<Placeholder>,
-    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
 ) {
     match item {
         Item::None => {}
-        Item::Value(value) => scrub_value(value, path, root, placeholders, raw_scalars),
-        Item::Table(table) => scrub_table(table, path, root, placeholders, raw_scalars),
+        Item::Value(value) => scrub_value(value, path, root, placeholders),
+        Item::Table(table) => scrub_table(table, path, root, placeholders),
         Item::ArrayOfTables(tables) => {
-            scrub_array_of_tables(tables, path, root, placeholders, raw_scalars);
+            scrub_array_of_tables(tables, path, root, placeholders);
         }
     }
 }
@@ -160,18 +145,11 @@ fn scrub_item(
 fn scrub_array_of_tables(
     tables: &mut ArrayOfTables,
     path: &NodePath,
-    root: &Node,
+    root: &mut Node,
     placeholders: &mut Vec<Placeholder>,
-    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
 ) {
     for (index, table) in tables.iter_mut().enumerate() {
-        scrub_table(
-            table,
-            &path.child_index(index),
-            root,
-            placeholders,
-            raw_scalars,
-        );
+        scrub_table(table, &path.child_index(index), root, placeholders);
     }
 }
 
@@ -184,31 +162,18 @@ fn raw_toml_literal(value: &Value) -> String {
 fn scrub_value(
     value: &mut Value,
     path: &NodePath,
-    root: &Node,
+    root: &mut Node,
     placeholders: &mut Vec<Placeholder>,
-    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
 ) {
     match value {
         Value::Array(array) => {
             for (index, value) in array.iter_mut().enumerate() {
-                scrub_value(
-                    value,
-                    &path.child_index(index),
-                    root,
-                    placeholders,
-                    raw_scalars,
-                );
+                scrub_value(value, &path.child_index(index), root, placeholders);
             }
         }
         Value::InlineTable(table) => {
             for (key, value) in table.iter_mut() {
-                scrub_value(
-                    value,
-                    &path.child_key(key.get()),
-                    root,
-                    placeholders,
-                    raw_scalars,
-                );
+                scrub_value(value, &path.child_key(key.get()), root, placeholders);
             }
         }
         Value::String(formatted) => {
@@ -218,17 +183,17 @@ fn scrub_value(
             let decor = value.decor().clone();
             *value = Value::from(token.clone());
             *value.decor_mut() = decor;
-            if let Some(scalar) = root.at_path(path).and_then(Node::scalar) {
-                let default_rendered = match scalar {
+            if let Some(leaf) = root.at_path_mut(path).and_then(Node::leaf_mut) {
+                let default_rendered = match leaf.scalar() {
                     Scalar::String(text) => styled_toml_string(text, style)
                         .ok()
                         .map(|val| raw_toml_literal(&val)),
-                    _ => node_to_edit_value(&Node::Scalar(scalar.clone()), path)
+                    other => node_to_edit_value(&Node::scalar_value(other.clone()), path)
                         .ok()
                         .map(|val| raw_toml_literal(&val)),
                 };
                 if default_rendered.as_deref() != Some(raw_source.as_str()) {
-                    raw_scalars.insert(path.clone(), RawScalar::new(raw_source, scalar.clone()));
+                    leaf.set_raw(raw_source);
                 }
             }
             placeholders.push(Placeholder::new(token, path.clone()));
@@ -239,12 +204,13 @@ fn scrub_value(
             let decor = value.decor().clone();
             *value = Value::from(token.clone());
             *value.decor_mut() = decor;
-            if let Some(scalar) = root.at_path(path).and_then(Node::scalar) {
-                let default_rendered = node_to_edit_value(&Node::Scalar(scalar.clone()), path)
-                    .ok()
-                    .map(|val| raw_toml_literal(&val));
+            if let Some(leaf) = root.at_path_mut(path).and_then(Node::leaf_mut) {
+                let default_rendered =
+                    node_to_edit_value(&Node::scalar_value(leaf.scalar().clone()), path)
+                        .ok()
+                        .map(|val| raw_toml_literal(&val));
                 if default_rendered.as_deref() != Some(raw_source.as_str()) {
-                    raw_scalars.insert(path.clone(), RawScalar::new(raw_source, scalar.clone()));
+                    leaf.set_raw(raw_source);
                 }
             }
             placeholders.push(Placeholder::new(token, path.clone()));
@@ -256,14 +222,23 @@ fn scrub_value(
 /// `Node::Mapping`: existing keys are updated in place (preserving comments,
 /// decor, and quote style), deleted keys are removed, and newly added keys are
 /// inserted cleanly.
-fn reconcile_table(
-    table: &mut Table,
-    node: &Node,
-    path: &NodePath,
-    raw_scalars: &BTreeMap<NodePath, RawScalar>,
-) -> Result<(), SourceError> {
+fn reconcile_table(table: &mut Table, node: &Node, path: &NodePath) -> Result<(), SourceError> {
     let Node::Mapping(values) = node else {
         return Err(SourceError::LayoutMismatch(path.clone()));
+    };
+
+    // Preserve a file-level header comment separated by a blank line from the
+    // first root key when that first key is removed.
+    let preserved_root_header = if path.segments().is_empty() {
+        table.iter().next().and_then(|(first_key, _)| {
+            if values.contains_key(first_key) {
+                return None;
+            }
+            let prefix = table.key(first_key)?.leaf_decor().prefix()?.as_str()?;
+            extract_header_prefix(prefix)
+        })
+    } else {
+        None
     };
 
     // Remove keys that no longer exist in the target mapping.
@@ -280,7 +255,7 @@ fn reconcile_table(
     for (key, item) in table.iter_mut() {
         let child_path = path.child_key(key.get());
         if let Some(child) = values.get(key.get()) {
-            reconcile_item(item, child, &child_path, raw_scalars)?;
+            reconcile_item(item, child, &child_path)?;
         }
     }
 
@@ -293,15 +268,41 @@ fn reconcile_table(
         }
     }
 
+    if let Some(header) = preserved_root_header {
+        if let Some((mut first_key, _)) = table.iter_mut().next() {
+            let existing = first_key
+                .leaf_decor()
+                .prefix()
+                .and_then(|raw| raw.as_str())
+                .unwrap_or("")
+                .to_owned();
+            first_key
+                .leaf_decor_mut()
+                .set_prefix(format!("{header}{existing}"));
+        } else {
+            let existing = table
+                .decor()
+                .prefix()
+                .and_then(|raw| raw.as_str())
+                .unwrap_or("")
+                .to_owned();
+            table.decor_mut().set_prefix(format!("{header}{existing}"));
+        }
+    }
+
     Ok(())
 }
 
-fn reconcile_item(
-    item: &mut Item,
-    node: &Node,
-    path: &NodePath,
-    raw_scalars: &BTreeMap<NodePath, RawScalar>,
-) -> Result<(), SourceError> {
+/// Extracts any comment/blank-line header up through the last blank line in a
+/// TOML key's leading decor prefix.
+fn extract_header_prefix(prefix: &str) -> Option<String> {
+    let lines: Vec<&str> = prefix.split_inclusive('\n').collect();
+    let last_blank = lines.iter().rposition(|line| line.trim().is_empty())?;
+    let header: String = lines[..=last_blank].concat();
+    header.contains('#').then_some(header)
+}
+
+fn reconcile_item(item: &mut Item, node: &Node, path: &NodePath) -> Result<(), SourceError> {
     match item {
         Item::None => {
             *item = node_to_edit_item(node, path)?;
@@ -312,11 +313,11 @@ fn reconcile_item(
                 *item = node_to_edit_item(node, path)?;
                 Ok(())
             }
-            _ => reconcile_value(value, node, path, raw_scalars),
+            _ => reconcile_value(value, node, path),
         },
         Item::Table(table) => {
             if matches!(node, Node::Mapping(_)) {
-                reconcile_table(table, node, path, raw_scalars)
+                reconcile_table(table, node, path)
             } else {
                 *item = node_to_edit_item(node, path)?;
                 Ok(())
@@ -329,7 +330,7 @@ fn reconcile_item(
             };
             if tables.len() == values.len() {
                 for (index, (table, value)) in tables.iter_mut().zip(values).enumerate() {
-                    reconcile_table(table, value, &path.child_index(index), raw_scalars)?;
+                    reconcile_table(table, value, &path.child_index(index))?;
                 }
                 Ok(())
             } else {
@@ -340,12 +341,7 @@ fn reconcile_item(
     }
 }
 
-fn reconcile_value(
-    value: &mut Value,
-    node: &Node,
-    path: &NodePath,
-    raw_scalars: &BTreeMap<NodePath, RawScalar>,
-) -> Result<(), SourceError> {
+fn reconcile_value(value: &mut Value, node: &Node, path: &NodePath) -> Result<(), SourceError> {
     match value {
         Value::Array(array) => {
             let Node::Sequence(values) = node else {
@@ -356,7 +352,7 @@ fn reconcile_value(
             };
             if array.len() == values.len() {
                 for (index, (item, node)) in array.iter_mut().zip(values).enumerate() {
-                    reconcile_value(item, node, &path.child_index(index), raw_scalars)?;
+                    reconcile_value(item, node, &path.child_index(index))?;
                 }
                 Ok(())
             } else {
@@ -384,7 +380,7 @@ fn reconcile_value(
             for (key, item) in table.iter_mut() {
                 let child_path = path.child_key(key.get());
                 if let Some(child) = values.get(key.get()) {
-                    reconcile_value(item, child, &child_path, raw_scalars)?;
+                    reconcile_value(item, child, &child_path)?;
                 }
             }
             for (key, child) in values {
@@ -398,11 +394,7 @@ fn reconcile_value(
         Value::String(token) if token.value().starts_with("__GV_") => {
             let token_str = token.value().clone();
             let decor = value.decor().clone();
-            if let Some(scalar) = node.scalar()
-                && let Some(raw) = raw_scalars
-                    .get(path)
-                    .and_then(|entry| entry.preserved_raw(scalar))
-            {
+            if let Some(raw) = node.leaf().and_then(|leaf| leaf.raw()) {
                 *value = parse_toml_literal(raw)?;
                 *value.decor_mut() = decor;
                 return Ok(());
@@ -410,10 +402,8 @@ fn reconcile_value(
             let style = token_str
                 .split_once("__@")
                 .map(|(_, style)| style.to_owned());
-            *value = match (node, style.as_deref()) {
-                (Node::Scalar(Scalar::String(value)), Some(style)) => {
-                    styled_toml_string(value, style)?
-                }
+            *value = match (node.scalar(), style.as_deref()) {
+                (Some(Scalar::String(value)), Some(style)) => styled_toml_string(value, style)?,
                 _ => node_to_edit_value(node, path)?,
             };
             *value.decor_mut() = decor;
@@ -512,20 +502,23 @@ fn styled_toml_string(value: &str, style: &str) -> Result<Value, SourceError> {
 
 fn node_to_edit_value(node: &Node, path: &NodePath) -> Result<Value, SourceError> {
     match node {
-        Node::Scalar(Scalar::String(value)) => Ok(Value::from(value.clone())),
-        Node::Scalar(Scalar::Integer(value)) => value
-            .parse::<i64>()
-            .map(Value::from)
-            .map_err(|error| generate_error(error.to_string())),
-        Node::Scalar(Scalar::Float(value)) => value
-            .parse::<f64>()
-            .map(Value::from)
-            .map_err(|error| generate_error(error.to_string())),
-        Node::Scalar(Scalar::Bool(value)) => Ok(Value::from(*value)),
-        Node::Scalar(Scalar::DateTime(value)) => value
-            .parse::<toml_edit::Datetime>()
-            .map(Value::from)
-            .map_err(|error| generate_error(error.to_string())),
+        Node::Scalar(leaf) => match leaf.scalar() {
+            Scalar::String(value) => Ok(Value::from(value.clone())),
+            Scalar::Integer(value) => value
+                .parse::<i64>()
+                .map(Value::from)
+                .map_err(|error| generate_error(error.to_string())),
+            Scalar::Float(value) => value
+                .parse::<f64>()
+                .map(Value::from)
+                .map_err(|error| generate_error(error.to_string())),
+            Scalar::Bool(value) => Ok(Value::from(*value)),
+            Scalar::DateTime(value) => value
+                .parse::<toml_edit::Datetime>()
+                .map(Value::from)
+                .map_err(|error| generate_error(error.to_string())),
+            Scalar::Null => Err(SourceError::LayoutMismatch(path.clone())),
+        },
         Node::Sequence(values) => {
             let mut array = Array::new();
             for (index, value) in values.iter().enumerate() {
@@ -540,9 +533,7 @@ fn node_to_edit_value(node: &Node, path: &NodePath) -> Result<Value, SourceError
             }
             Ok(Value::InlineTable(table))
         }
-        Node::Scalar(Scalar::Null) | Node::Tagged { .. } => {
-            Err(SourceError::LayoutMismatch(path.clone()))
-        }
+        Node::Tagged { .. } => Err(SourceError::LayoutMismatch(path.clone())),
     }
 }
 

@@ -28,5 +28,7 @@ pub mod semantic;
 pub(crate) mod slug;
 pub mod source;
 pub(crate) mod status;
+pub(crate) mod sync;
+pub(crate) mod trust;
 pub(crate) mod verify;
 pub(crate) mod workspace;

@@ -41,6 +41,10 @@ fn conflicted_fixture(main_body: &str, feature_body: &str) -> GitFixture {
         fixture.run_git(&["checkout", "-q", "main"]),
         "checkout main",
     );
+    assert_success(
+        fixture.run_gitveil(&["open"]),
+        "open after switching to main",
+    );
     seal_and_commit(&fixture, main_body, "main change");
     let merge = fixture.run_git(&["merge", "--no-edit", "feature"]);
     assert!(
@@ -204,6 +208,7 @@ fn conflicted_two_recipient_fixture() -> (GitFixture, String, std::path::PathBuf
         fixture.run_git(&["checkout", "-q", "main"]),
         "checkout main",
     );
+    assert_success(fixture.run_gitveil(&["open"]), "open after checkout main");
     seal_and_commit(&fixture, "A=ours\nB=base\n", "main change");
     let merge = fixture.run_git(&["merge", "--no-edit", "feature"]);
     assert!(

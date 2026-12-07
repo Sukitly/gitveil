@@ -59,6 +59,7 @@ pub(crate) fn doctor(current: &Path) -> Result<DoctorReport> {
     if let Some(repository) = workspace.repository() {
         checks.push(check_git_index(repository, manifest)?);
         checks.push(check_gitignore(repository, manifest)?);
+        checks.push(check_policy_trust(&workspace));
     }
 
     let (perm_check, env_check) = check_workspace_files(&workspace)?;
@@ -154,6 +155,64 @@ fn check_gitignore(repository: &Repository, manifest: &Manifest) -> Result<Docto
             detail: issues.join("; "),
         }
     })
+}
+
+fn check_policy_trust(workspace: &Workspace) -> DoctorCheck {
+    let Some(store) = workspace.policy_trust() else {
+        return DoctorCheck {
+            name: "policy-trust".to_owned(),
+            severity: CheckSeverity::Ok,
+            detail: "policy trust applies only inside Git repositories".to_owned(),
+        };
+    };
+    let manifest = workspace.manifest();
+    let mut untrusted = Vec::new();
+    for name in manifest.policy_names() {
+        let Some(policy) = manifest.recipient_policy(name) else {
+            continue;
+        };
+        let has_unsealed = manifest
+            .entries()
+            .iter()
+            .filter(|entry| entry.recipient_policy() == name)
+            .any(|entry| {
+                workspace
+                    .read(&entry.ciphertext_path())
+                    .ok()
+                    .flatten()
+                    .is_none()
+            });
+        if !has_unsealed {
+            continue;
+        }
+        match store.is_approved(policy) {
+            Ok(true) => {}
+            Ok(false) => untrusted.push(name.as_str().to_owned()),
+            Err(error) => {
+                return DoctorCheck {
+                    name: "policy-trust".to_owned(),
+                    severity: CheckSeverity::Error,
+                    detail: error.to_string(),
+                };
+            }
+        }
+    }
+    if untrusted.is_empty() {
+        DoctorCheck {
+            name: "policy-trust".to_owned(),
+            severity: CheckSeverity::Ok,
+            detail: "all policies with unsealed entries are locally trusted".to_owned(),
+        }
+    } else {
+        DoctorCheck {
+            name: "policy-trust".to_owned(),
+            severity: CheckSeverity::Warning,
+            detail: format!(
+                "untrusted recipient policy for first seal ({}); review .gitveilrc.json and run gitveil policy trust <policy>",
+                untrusted.join(", ")
+            ),
+        }
+    }
 }
 
 fn check_workspace_files(workspace: &Workspace) -> Result<(DoctorCheck, DoctorCheck)> {
