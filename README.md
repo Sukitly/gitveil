@@ -52,6 +52,7 @@ Each release also provides `SHA256SUMS` and native archives for Linux and macOS 
 ```text
 bin/gitveil
 share/licenses/gitveil/LICENSE
+share/licenses/gitveil/THIRD-PARTY-NOTICES.txt
 ```
 
 Place `<prefix>/bin` on `PATH`.

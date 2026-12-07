@@ -43,7 +43,7 @@ Complete validation runs in GitHub Actions across three checks defined by `.conf
 
 | Check | Runner | Scope |
 |---|---|---|
-| `Core` | Ubuntu | Platform-independent unit and `contract_*` tests, formatting, functional-core and doc-link checks, Clippy, and `cargo deny check` |
+| `Core` | Ubuntu | Platform-independent unit and `contract_*` tests, formatting, functional-core, doc-link, and third-party license notice checks, Clippy, and `cargo deny check` |
 | `Linux` | Ubuntu | Native CLI, Git, crypto, identity, filesystem, runtime, release build, and package validation |
 | `macOS` | macOS | The same native host suite on macOS |
 

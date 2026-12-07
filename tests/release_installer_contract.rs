@@ -17,8 +17,9 @@ const TARGETS: [(&str, &str); 4] = [
     ("linux", "aarch64"),
     ("linux", "x86_64"),
 ];
-const INSTALL_FILES: [(&str, u32); 2] = [
+const INSTALL_FILES: [(&str, u32); 3] = [
     ("share/licenses/gitveil/LICENSE", 0o644),
+    ("share/licenses/gitveil/THIRD-PARTY-NOTICES.txt", 0o644),
     ("bin/gitveil", 0o755),
 ];
 
