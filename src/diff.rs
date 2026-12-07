@@ -72,7 +72,20 @@ fn diff_entry(
     let remote = crypto::decrypt_source(identities, &ciphertext, entry.format())?;
     let local = parse(entry.format(), &plaintext)
         .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?;
-    let changes = semantic::diff(remote.root(), local.root());
+    let mut changes = semantic::diff(remote.root(), local.root());
+    let remote_raw = remote.effective_raw_scalars();
+    let local_raw = local.effective_raw_scalars();
+    let mut raw_paths: Vec<&crate::source::NodePath> =
+        remote_raw.keys().chain(local_raw.keys()).copied().collect();
+    raw_paths.sort();
+    raw_paths.dedup();
+    for raw_path in raw_paths {
+        if remote_raw.get(raw_path) != local_raw.get(raw_path)
+            && !changes.iter().any(|change| change.path() == raw_path)
+        {
+            changes.push(Change::modified(raw_path.clone()));
+        }
+    }
     let layout_changed = remote.layout() != local.layout();
     if changes.is_empty() && !layout_changed {
         Ok(DiffOutcome::Clean)

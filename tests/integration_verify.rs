@@ -136,18 +136,27 @@ fn range_restricts_the_scan_and_rejects_flag_injection() {
 fn legacy_v1_sops_ciphertext_in_history_is_not_flagged_after_upgrade() {
     let fixture = GitFixture::new();
     fixture.initialize();
-    let legacy_sops_dotenv = "\
-API_KEY=ENC[AES256_GCM,data:ZmFrZQ==,iv:MTIzNDU2Nzg5MDEyMzQ1Ng==,tag:YWJjZGVmZ2hpamtsbW5vcA==,type:str]
-sops_lastmodified=2026-01-01T00:00:00Z
-sops_mac=ENC[AES256_GCM,data:bWFj,iv:MTIzNDU2Nzg5MDEyMzQ1Ng==,tag:YWJjZGVmZ2hpamtsbW5vcA==,type:str]
-sops_version=3.12.2
+    // Authentic Gitveil 0.1/0.2 v1 SOPS YAML envelope structure
+    // (`gitveil_v1_<format>: {data, layout, types}` + `sops:` metadata).
+    let legacy_sops_v1 = "\
+gitveil_v1_dotenv:
+    data:
+        API_KEY: ENC[AES256_GCM,data:ZmFrZQ==,iv:MTIzNDU2Nzg5MDEyMzQ1Ng==,tag:YWJjZGVmZ2hpamtsbW5vcA==,type:str]
+    layout: ENC[AES256_GCM,data:bGF5b3V0,iv:MTIzNDU2Nzg5MDEyMzQ1Ng==,tag:YWJjZGVmZ2hpamtsbW5vcA==,type:str]
+    types: ENC[AES256_GCM,data:dHlwZXM=,iv:MTIzNDU2Nzg5MDEyMzQ1Ng==,tag:YWJjZGVmZ2hpamtsbW5vcA==,type:str]
+sops:
+    age:
+        - recipient: age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
+          enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCg==
+            -----END AGE ENCRYPTED FILE-----
+    lastmodified: \"2026-01-01T00:00:00Z\"
+    mac: ENC[AES256_GCM,data:bWFj,iv:MTIzNDU2Nzg5MDEyMzQ1Ng==,tag:YWJjZGVmZ2hpamtsbW5vcA==,type:str]
+    version: 3.12.2
 ";
     // Commit legacy v1 SOPS ciphertext in history, then upgrade to v2 ciphertext.
-    fs::write(
-        fixture.root().join("secret.env.gitveil"),
-        legacy_sops_dotenv,
-    )
-    .expect("legacy");
+    fs::write(fixture.root().join("secret.env.gitveil"), legacy_sops_v1).expect("legacy");
     assert_success(
         fixture.run_git(&["add", "-f", "secret.env.gitveil"]),
         "stage legacy",
@@ -179,14 +188,18 @@ fn legacy_v1_sops_blob_with_unencrypted_plaintext_leaf_is_still_flagged() {
     let fixture = GitFixture::new();
     fixture.initialize();
 
-    // Partially encrypted SOPS-like blob containing an unencrypted leaf (e.g.
+    // Partially encrypted SOPS YAML blob containing an unencrypted leaf (e.g.
     // from `unencrypted_suffix` or a spoofed wrapper) must fail closed.
     let partial_sops = "\
-SECRET=ENC[AES256_GCM,data:Zm9v,iv:YmFy,tag:YmF6,type:str]
-LEAKED_UNENCRYPTED=plain-secret-value
-sops_lastmodified=2025-01-01T00:00:00Z
-sops_mac=ENC[AES256_GCM,data:bWFj,iv:aXY=,tag:dGFn,type:str]
-sops_version=3.9.4
+gitveil_v1_dotenv:
+    data:
+        SECRET: ENC[AES256_GCM,data:Zm9v,iv:YmFy,tag:YmF6,type:str]
+        LEAKED_UNENCRYPTED: plain-secret-value
+    layout: ENC[AES256_GCM,data:bGF5b3V0,iv:YmFy,tag:YmF6,type:str]
+sops:
+    lastmodified: \"2025-01-01T00:00:00Z\"
+    mac: ENC[AES256_GCM,data:bWFj,iv:aXY=,tag:dGFn,type:str]
+    version: 3.9.4
 ";
     fs::write(fixture.root().join("secret.env.gitveil"), partial_sops).expect("write partial sops");
     assert_success(

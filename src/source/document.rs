@@ -1066,7 +1066,7 @@ impl SourceDocument {
             && self.effective_raw_scalars() == other.effective_raw_scalars()
     }
 
-    fn effective_raw_scalars(&self) -> BTreeMap<&NodePath, &str> {
+    pub(crate) fn effective_raw_scalars(&self) -> BTreeMap<&NodePath, &str> {
         self.raw_scalars
             .iter()
             .filter_map(|(path, raw)| {

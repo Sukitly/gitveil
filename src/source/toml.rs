@@ -219,7 +219,17 @@ fn scrub_value(
             *value = Value::from(token.clone());
             *value.decor_mut() = decor;
             if let Some(scalar) = root.at_path(path).and_then(Node::scalar) {
-                raw_scalars.insert(path.clone(), RawScalar::new(raw_source, scalar.clone()));
+                let default_rendered = match scalar {
+                    Scalar::String(text) => styled_toml_string(text, style)
+                        .ok()
+                        .map(|val| raw_toml_literal(&val)),
+                    _ => node_to_edit_value(&Node::Scalar(scalar.clone()), path)
+                        .ok()
+                        .map(|val| raw_toml_literal(&val)),
+                };
+                if default_rendered.as_deref() != Some(raw_source.as_str()) {
+                    raw_scalars.insert(path.clone(), RawScalar::new(raw_source, scalar.clone()));
+                }
             }
             placeholders.push(Placeholder::new(token, path.clone()));
         }
@@ -230,7 +240,12 @@ fn scrub_value(
             *value = Value::from(token.clone());
             *value.decor_mut() = decor;
             if let Some(scalar) = root.at_path(path).and_then(Node::scalar) {
-                raw_scalars.insert(path.clone(), RawScalar::new(raw_source, scalar.clone()));
+                let default_rendered = node_to_edit_value(&Node::Scalar(scalar.clone()), path)
+                    .ok()
+                    .map(|val| raw_toml_literal(&val));
+                if default_rendered.as_deref() != Some(raw_source.as_str()) {
+                    raw_scalars.insert(path.clone(), RawScalar::new(raw_source, scalar.clone()));
+                }
             }
             placeholders.push(Placeholder::new(token, path.clone()));
         }

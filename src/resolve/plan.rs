@@ -4,7 +4,7 @@ use similar::{DiffTag, TextDiff};
 
 use crate::error::SecretBytes;
 use crate::semantic::merge_partial;
-use crate::source::{Layout, NodePath, RawScalar, SourceDocument, SourceError};
+use crate::source::{FormatLayout, Layout, NodePath, RawScalar, SourceDocument, SourceError};
 
 pub(super) enum MergePlan {
     Merged(SourceDocument),
@@ -32,44 +32,60 @@ pub(super) fn plan_merge(
                 raw_scalars,
             )))
         }
-        (false, Some(layout)) if !partial.has_root_or_order_conflict => {
-            let path = partial
-                .conflicts
-                .first()
-                .map_or_else(NodePath::root, |conflict| conflict.path().clone());
-            let ours_doc = SourceDocument::with_raw_scalars(
-                ours.format(),
-                partial.ours_merged,
-                layout.clone(),
-                merge_raw_scalars(base, ours, theirs, true),
-            );
-            let theirs_doc = SourceDocument::with_raw_scalars(
-                ours.format(),
-                partial.theirs_merged,
-                layout,
-                merge_raw_scalars(base, ours, theirs, false),
-            );
-            let document = match (ours_doc.generate(), theirs_doc.generate()) {
-                (Ok(o), Ok(t)) => build_conflict_bytes(&o, &t, marker_size),
-                _ => build_conflict(ours, theirs, marker_size)?,
+        (data_clean, merged_layout) => {
+            let path = if data_clean {
+                NodePath::root()
+            } else {
+                partial
+                    .conflicts
+                    .first()
+                    .map_or_else(NodePath::root, |conflict| conflict.path().clone())
+            };
+            let document = if partial.has_root_or_order_conflict {
+                build_conflict(ours, theirs, marker_size)?
+            } else {
+                let (ours_layout, theirs_layout) = match merged_layout {
+                    Some(layout) => (layout.clone(), layout),
+                    None => (
+                        fill_missing_dotenv_entries(ours.layout(), theirs.layout()),
+                        fill_missing_dotenv_entries(theirs.layout(), ours.layout()),
+                    ),
+                };
+                let ours_doc = SourceDocument::with_raw_scalars(
+                    ours.format(),
+                    partial.ours_merged,
+                    ours_layout,
+                    merge_raw_scalars(base, ours, theirs, true),
+                );
+                let theirs_doc = SourceDocument::with_raw_scalars(
+                    ours.format(),
+                    partial.theirs_merged,
+                    theirs_layout,
+                    merge_raw_scalars(base, ours, theirs, false),
+                );
+                match (ours_doc.generate(), theirs_doc.generate()) {
+                    (Ok(o), Ok(t)) => build_conflict_bytes(&o, &t, marker_size),
+                    _ => build_conflict(ours, theirs, marker_size)?,
+                }
             };
             Ok(MergePlan::Conflict { path, document })
         }
-        (false, _) => {
-            let path = partial
-                .conflicts
-                .first()
-                .map_or_else(NodePath::root, |conflict| conflict.path().clone());
-            Ok(MergePlan::Conflict {
-                path,
-                document: build_conflict(ours, theirs, marker_size)?,
-            })
-        }
-        (true, None) => Ok(MergePlan::Conflict {
-            path: NodePath::root(),
-            document: build_conflict(ours, theirs, marker_size)?,
-        }),
     }
+}
+
+fn fill_missing_dotenv_entries(primary: &Layout, secondary: &Layout) -> Layout {
+    let FormatLayout::Dotenv { entries, .. } = primary.format_layout() else {
+        return primary.clone();
+    };
+    let mut updated = primary.clone();
+    let mut merged_entries = entries.clone();
+    for entry in secondary.dotenv() {
+        if !merged_entries.iter().any(|item| item.key == entry.key) {
+            merged_entries.push(entry.clone());
+        }
+    }
+    updated.set_dotenv(merged_entries);
+    updated
 }
 
 fn merge_raw_scalars(
@@ -291,6 +307,40 @@ mod tests {
         assert_eq!(
             text,
             "<<<<<<< ours\nA=ours\n=======\nA=theirs\n>>>>>>> theirs\nB=theirs-only\nC=ours-only\n"
+        );
+    }
+
+    #[test]
+    fn layout_conflict_keeps_one_sided_data_changes_outside_markers() {
+        let base = document(b"# c\nA=1\nB=1\n");
+        let ours = document(b"# ours\nA=1\nB=1\n");
+        let theirs = document(b"# theirs\nA=1\nB=theirs-only\n");
+        let MergePlan::Conflict { path, document } =
+            plan_merge(&base, &ours, &theirs, 7).expect("merge plan")
+        else {
+            panic!("comment conflict expected");
+        };
+        assert_eq!(path.to_string(), "$");
+        let text = String::from_utf8(document.copy_out()).expect("UTF-8");
+        assert_eq!(
+            text,
+            "<<<<<<< ours\n# ours\n=======\n# theirs\n>>>>>>> theirs\nA=1\nB=theirs-only\n"
+        );
+
+        // YAML: comment conflict + ours adds `y: 2` must keep `y: 2` outside markers.
+        let y_base = parse(SourceFormat::Yaml, b"# c\nx: 1\n").expect("yaml base");
+        let y_ours = parse(SourceFormat::Yaml, b"# ours\nx: 1\ny: 2\n").expect("yaml ours");
+        let y_theirs = parse(SourceFormat::Yaml, b"# theirs\nx: 1\n").expect("yaml theirs");
+        let MergePlan::Conflict {
+            document: y_doc, ..
+        } = plan_merge(&y_base, &y_ours, &y_theirs, 7).expect("yaml merge plan")
+        else {
+            panic!("yaml comment conflict expected");
+        };
+        let y_text = String::from_utf8(y_doc.copy_out()).expect("UTF-8");
+        assert_eq!(
+            y_text,
+            "<<<<<<< ours\n# ours\n=======\n# theirs\n>>>>>>> theirs\nx: 1\ny: 2\n"
         );
     }
 }

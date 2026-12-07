@@ -45,10 +45,16 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
     let mut raw_scalars = BTreeMap::new();
     for replacement in replacements {
         if let Some(scalar) = root.at_path(&replacement.path).and_then(Node::scalar) {
-            raw_scalars.insert(
-                replacement.path.clone(),
-                RawScalar::new(replacement.raw_source, scalar.clone()),
-            );
+            let default_rendered = body.find(&replacement.token).and_then(|token_start| {
+                render_scalar_in_context(&Node::Scalar(scalar.clone()), &body, token_start, None)
+                    .ok()
+            });
+            if default_rendered.as_deref() != Some(replacement.raw_source.as_str()) {
+                raw_scalars.insert(
+                    replacement.path.clone(),
+                    RawScalar::new(replacement.raw_source, scalar.clone()),
+                );
+            }
         }
         placeholders.push(Placeholder::new(replacement.token, replacement.path));
     }

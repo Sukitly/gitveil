@@ -257,3 +257,71 @@ fn seal_and_open_round_trip_edge_cases_verbatim_across_all_formats() {
         "pure value edit must keep the encrypted layout token byte-for-byte identical"
     );
 }
+
+#[test]
+fn literal_only_edits_are_consistent_across_status_diff_and_seal() {
+    let fixture = GitFixture::new();
+    fixture.initialize();
+    fs::write(
+        fixture.root().join("literal.yaml"),
+        "quoted: 'single'\nhex: 0x1F\n",
+    )
+    .expect("write yaml");
+    assert_success(
+        fixture.run_gitveil(&["add", "literal.yaml", "--format", "yaml"]),
+        "add yaml",
+    );
+    assert_success(
+        fixture.run_gitveil(&["seal", "literal.yaml"]),
+        "initial seal",
+    );
+
+    // Formatting-only scalar literal changes (e.g. `0x1F` -> `31` or
+    // `'single'` -> `"single"`) must be surfaced consistently by `status`,
+    // `diff`, and `seal`.
+    fs::write(
+        fixture.root().join("literal.yaml"),
+        "quoted: \"single\"\nhex: 31\n",
+    )
+    .expect("edit literal forms");
+
+    let status = fixture.run_gitveil(&["status", "literal.yaml"]);
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_out.contains("local edits")
+            && status_out.contains("quoted")
+            && status_out.contains("hex"),
+        "status must report literal-only edits: {status_out}"
+    );
+
+    let diff = fixture.run_gitveil(&["diff", "literal.yaml"]);
+    assert_eq!(diff.status.code(), Some(1), "diff exits 1 on literal edit");
+    let diff_out = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        diff_out.contains("~ quoted")
+            && diff_out.contains("~ hex")
+            && !diff_out.contains("~ layout"),
+        "diff must report modified keys without layout drift: {diff_out}"
+    );
+
+    assert_success(
+        fixture.run_gitveil(&["seal", "literal.yaml"]),
+        "seal literal edits",
+    );
+    let clean_status = assert_success(
+        fixture.run_gitveil(&["status", "literal.yaml"]),
+        "status clean after literal seal",
+    );
+    assert!(
+        String::from_utf8_lossy(&clean_status.stdout).contains("literal.yaml: clean"),
+        "status must return to clean after sealing literal edits"
+    );
+    let clean_diff = assert_success(
+        fixture.run_gitveil(&["diff", "literal.yaml"]),
+        "diff clean after literal seal",
+    );
+    assert!(
+        String::from_utf8_lossy(&clean_diff.stdout).contains("clean"),
+        "diff must return to clean after sealing literal edits"
+    );
+}
