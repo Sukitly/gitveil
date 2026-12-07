@@ -55,7 +55,7 @@ export HOME=$HOME_DIR
 export XDG_CONFIG_HOME=$HOME_DIR/xdg
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL=$HOME_DIR/gitconfig
-unset SOPS_AGE_KEY SOPS_AGE_KEY_FILE SOPS_AGE_KEY_CMD
+unset GITVEIL_IDENTITY_FILE SOPS_AGE_KEY SOPS_AGE_KEY_FILE SOPS_AGE_KEY_CMD
 
 step() {
     printf '\n==> %s\n' "$1"
@@ -133,7 +133,7 @@ step "Generating an ephemeral age identity"
 RECIPIENT=$("$GITVEIL_BIN" identity recipients --identity "$IDENTITY_FILE") || \
     fail "gitveil recipient derivation failed"
 [ -n "$RECIPIENT" ] || fail "public recipient derivation returned no recipient"
-export SOPS_AGE_KEY_FILE=$IDENTITY_FILE
+export GITVEIL_IDENTITY_FILE=$IDENTITY_FILE
 
 step "Initializing the source repository"
 cd "$SOURCE_REPOSITORY"

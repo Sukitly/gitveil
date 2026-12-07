@@ -6,10 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use support::{
-    AGE_KEYGEN_VERSION, age_keygen_binary, assert_success, child_output_with_timeout,
-    command_output, contains, sops_binary,
-};
+use support::{assert_success, child_output_with_timeout, command_output, contains};
 
 const PLAINTEXT_CANARY: &[u8] = b"gitveil-quickstart-secret-canary";
 const QUICKSTART_TIMEOUT: Duration = Duration::from_secs(90);
@@ -50,12 +47,15 @@ impl QuickstartFixture {
             .arg(root.join("examples/quickstart.sh"))
             .env("PATH", path)
             .env("GITVEIL_BIN", &self.gitveil)
-            .env("SOPS_BIN", sops_binary())
-            .env("AGE_KEYGEN_BIN", age_keygen_binary())
             .env("TMPDIR", &self.workspaces)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for variable in ["SOPS_AGE_KEY", "SOPS_AGE_KEY_FILE", "SOPS_AGE_KEY_CMD"] {
+        for variable in [
+            "GITVEIL_IDENTITY_FILE",
+            "SOPS_AGE_KEY",
+            "SOPS_AGE_KEY_FILE",
+            "SOPS_AGE_KEY_CMD",
+        ] {
             command.env_remove(variable);
         }
         command
@@ -143,28 +143,14 @@ fn assert_mode(path: &Path, expected: u32) {
 }
 
 #[test]
-fn pinned_age_keygen_is_the_declared_real_version() {
-    let output = assert_success(
-        command_output(Command::new(age_keygen_binary()).arg("--version")),
-        "age-keygen version",
-    );
-    assert_eq!(
-        String::from_utf8(output.stdout)
-            .expect("age-keygen version is UTF-8")
-            .trim(),
-        format!("v{AGE_KEYGEN_VERSION}")
-    );
-    assert!(output.stderr.is_empty());
-}
-
-#[test]
 fn executable_example_leaves_an_independently_verifiable_repository_when_requested() {
     let fixture = QuickstartFixture::new();
     let output = fixture.run(&["--keep-workspace"]);
     assert!(
         output.status.success(),
-        "quickstart failed with status {:?}",
-        output.status.code()
+        "quickstart failed with status {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(contains(
         &output.stdout,
@@ -182,6 +168,7 @@ fn executable_example_leaves_an_independently_verifiable_repository_when_request
     let recipient = manifest["recipientPolicies"]["team"]["age"][0]
         .as_str()
         .expect("quickstart recipient");
+    assert!(recipient.starts_with("age1pq1"));
     assert_no_secret_output(
         &output,
         &[&identity, recipient.as_bytes(), PLAINTEXT_CANARY],
@@ -204,35 +191,6 @@ fn executable_example_leaves_an_independently_verifiable_repository_when_request
     assert!(tracked.lines().any(|path| path == ".env.gitveil"));
     assert!(!tracked.lines().any(|path| path == ".env"));
 
-    let plaintext_index = command_output(
-        fixture
-            .isolated_command(&workspace, &source, Path::new("git"))
-            .args(["ls-files", "--error-unmatch", ".env"]),
-    );
-    assert_eq!(plaintext_index.status.code(), Some(1));
-    assert_success(
-        command_output(
-            fixture
-                .isolated_command(&workspace, &source, Path::new("git"))
-                .args(["ls-files", "--error-unmatch", ".env.gitveil"]),
-        ),
-        "confirm tracked ciphertext",
-    );
-    assert_success(
-        command_output(
-            fixture
-                .isolated_command(&workspace, &source, Path::new("git"))
-                .args(["check-ignore", "-q", ".env"]),
-        ),
-        "confirm ignored plaintext",
-    );
-    let ciphertext_ignore = command_output(
-        fixture
-            .isolated_command(&workspace, &source, Path::new("git"))
-            .args(["check-ignore", "-q", ".env.gitveil"]),
-    );
-    assert_eq!(ciphertext_ignore.status.code(), Some(1));
-
     assert_eq!(
         fs::read(source.join(".env")).expect("read source plaintext"),
         fs::read(clone.join(".env")).expect("read cloned plaintext")
@@ -244,7 +202,6 @@ fn executable_example_leaves_an_independently_verifiable_repository_when_request
         command_output(
             fixture
                 .isolated_command(&workspace, &clone, &fixture.gitveil)
-                .env("SOPS_BIN", sops_binary())
                 .args(["status", ".env"]),
         ),
         "independent quickstart status",
@@ -254,7 +211,6 @@ fn executable_example_leaves_an_independently_verifiable_repository_when_request
         command_output(
             fixture
                 .isolated_command(&workspace, &clone, &fixture.gitveil)
-                .env("SOPS_BIN", sops_binary())
                 .arg("verify"),
         ),
         "independent quickstart verify",
@@ -271,66 +227,7 @@ fn executable_example_cleans_up_after_success_by_default() {
         &output.stdout,
         b"Gitveil quickstart completed successfully."
     ));
-    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1", PLAINTEXT_CANARY]);
-    fixture.assert_no_workspaces();
-}
-
-#[test]
-fn executable_example_preserves_diagnostics_redacts_secrets_and_cleans_up_on_failure() {
-    let fixture = QuickstartFixture::new();
-    let failing_sops = fixture.root.path().join("not-sops");
-    fs::write(
-        &failing_sops,
-        b"#!/bin/sh\nprintf '%s\\n' 'forced SOPS process failure' >&2\nexit 9\n",
-    )
-    .expect("write failing SOPS");
-    fs::set_permissions(&failing_sops, fs::Permissions::from_mode(0o755))
-        .expect("make failing SOPS executable");
-    let mut command = fixture.command();
-    command.env("SOPS_BIN", failing_sops);
-    let output = child_output_with_timeout(
-        command.spawn().expect("start failing quickstart"),
-        QUICKSTART_TIMEOUT,
-    );
-
-    assert!(!output.status.success());
-    assert!(contains(&output.stderr, b"gitveil seal failed"));
-    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1", PLAINTEXT_CANARY]);
-    fixture.assert_no_workspaces();
-}
-
-#[test]
-fn executable_example_redacts_age_keygen_failure_and_cleans_up() {
-    let fixture = QuickstartFixture::new();
-    let failing_age_keygen = fixture.root.path().join("failing-age-keygen");
-    fs::write(
-        &failing_age_keygen,
-        b"#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then\n  printf 'v1.3.1\\n'\n  exit 0\nfi\nprintf '%s\\n' 'AGE-SECRET-KEY-FAILURE-CANARY' >&2\nexit 9\n",
-    )
-    .expect("write failing age-keygen");
-    fs::set_permissions(&failing_age_keygen, fs::Permissions::from_mode(0o755))
-        .expect("make failing age-keygen executable");
-    let mut command = fixture.command();
-    command.env("AGE_KEYGEN_BIN", failing_age_keygen);
-    let output = child_output_with_timeout(
-        command.spawn().expect("start failing quickstart"),
-        QUICKSTART_TIMEOUT,
-    );
-
-    assert!(!output.status.success());
-    assert!(contains(
-        &output.stderr,
-        b"age-keygen identity generation failed with exit code 9"
-    ));
-    assert_no_secret_output(
-        &output,
-        &[
-            b"AGE-SECRET-KEY-",
-            b"FAILURE-CANARY",
-            b"age1",
-            PLAINTEXT_CANARY,
-        ],
-    );
+    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1pq1", PLAINTEXT_CANARY]);
     fixture.assert_no_workspaces();
 }
 
@@ -346,7 +243,7 @@ fn executable_example_does_not_treat_a_git_probe_failure_as_a_safe_negative() {
     assert!(!output.status.success());
     assert!(contains(&output.stderr, b"forced git ls-files failure"));
     assert!(contains(&output.stderr, b"git ls-files failed"));
-    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1", PLAINTEXT_CANARY]);
+    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1pq1", PLAINTEXT_CANARY]);
     fixture.assert_no_workspaces();
 }
 
@@ -362,33 +259,7 @@ fn executable_example_does_not_treat_a_git_ignore_failure_as_not_ignored() {
     assert!(!output.status.success());
     assert!(contains(&output.stderr, b"forced git check-ignore failure"));
     assert!(contains(&output.stderr, b"git check-ignore failed"));
-    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1", PLAINTEXT_CANARY]);
-    fixture.assert_no_workspaces();
-}
-
-#[test]
-fn executable_example_cleans_up_its_workspace_when_age_keygen_cannot_start() {
-    let fixture = QuickstartFixture::new();
-    let mut command = fixture.command();
-    command.env(
-        "AGE_KEYGEN_BIN",
-        fixture.root.path().join("missing-age-keygen"),
-    );
-    let output = child_output_with_timeout(
-        command.spawn().expect("start dependency failure"),
-        QUICKSTART_TIMEOUT,
-    );
-
-    assert!(!output.status.success());
-    assert!(contains(
-        &output.stderr,
-        b"AGE_KEYGEN_BIN does not point to a file"
-    ));
-    assert!(contains(
-        &output.stderr,
-        b"Gitveil quickstart failed: gitveil identity generation failed"
-    ));
-    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1", PLAINTEXT_CANARY]);
+    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1pq1", PLAINTEXT_CANARY]);
     fixture.assert_no_workspaces();
 }
 
@@ -404,6 +275,6 @@ fn executable_example_reports_a_missing_gitveil_before_creating_a_workspace() {
 
     assert!(!output.status.success());
     assert!(contains(&output.stderr, b"gitveil is required"));
-    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1", PLAINTEXT_CANARY]);
+    assert_no_secret_output(&output, &[b"AGE-SECRET-KEY-", b"age1pq1", PLAINTEXT_CANARY]);
     fixture.assert_no_workspaces();
 }

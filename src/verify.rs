@@ -94,9 +94,7 @@ fn scan_plaintext_history(
 }
 
 fn is_valid_envelope(bytes: &[u8]) -> bool {
-    CiphertextEnvelope::detect_format(bytes)
-        .and_then(|format| CiphertextEnvelope::parse(bytes, format))
-        .is_ok()
+    CiphertextEnvelope::parse_any(bytes).is_ok()
 }
 
 fn scan_ciphertext_history(
@@ -113,20 +111,18 @@ fn scan_ciphertext_history(
             continue;
         };
         report.scanned_blobs += 1;
-        let outcome = CiphertextEnvelope::detect_format(&bytes)
+        let outcome = CiphertextEnvelope::parse_any(&bytes)
             .map_err(|error| error.to_string())
-            .and_then(|format| {
-                if format == entry.format() {
-                    Ok(format)
+            .and_then(|envelope| {
+                if envelope.format() == entry.format() {
+                    Ok(())
                 } else {
                     Err(format!(
-                        "carries format {format} but the manifest declares {}",
+                        "carries format {} but the manifest declares {}",
+                        envelope.format(),
                         entry.format()
                     ))
                 }
-            })
-            .and_then(|format| {
-                CiphertextEnvelope::parse(&bytes, format).map_err(|error| error.to_string())
             });
         if let Err(reason) = outcome {
             report.violations.push(Violation::InvalidCiphertext {

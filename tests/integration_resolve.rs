@@ -235,11 +235,12 @@ fn resolve_narrows_to_the_policy_intersection_and_excludes_removed_recipients() 
     // binary; the removed identity cannot: the merged theirs-side value was
     // never encrypted under a key the removed party holds.
     let mut kept = fixture.command_without_identity(fixture.binary());
-    kept.env("SOPS_AGE_KEY_FILE", &second_identity).arg("open");
+    kept.env("GITVEIL_IDENTITY_FILE", &second_identity)
+        .arg("open");
     assert_success(command_output(&mut kept), "open with the kept identity");
     let mut excluded = fixture.command_without_identity(fixture.binary());
     excluded
-        .env("SOPS_AGE_KEY_FILE", &removed_identity)
+        .env("GITVEIL_IDENTITY_FILE", &removed_identity)
         .arg("open");
     assert_eq!(
         command_output(&mut excluded).status.code(),
@@ -288,15 +289,13 @@ fn resolve_narrows_and_reports_the_pending_addition_together() {
     // pending addition afterwards.
     let mut excluded = fixture.command_without_identity(fixture.binary());
     excluded
-        .env("SOPS_AGE_KEY_FILE", &removed_identity)
+        .env("GITVEIL_IDENTITY_FILE", &removed_identity)
         .arg("open");
     assert_eq!(command_output(&mut excluded).status.code(), Some(1));
     let mut converge = fixture.command_without_identity(fixture.binary());
-    converge.env("SOPS_AGE_KEY_FILE", &second_identity).args([
-        "recipient",
-        "add",
-        pending.as_str(),
-    ]);
+    converge
+        .env("GITVEIL_IDENTITY_FILE", &second_identity)
+        .args(["recipient", "add", pending.as_str()]);
     assert_success(
         command_output(&mut converge),
         "converge the pending addition",

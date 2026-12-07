@@ -1,12 +1,12 @@
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-compile_error!("Gitveil v1 supports macOS and Linux only");
+compile_error!("Gitveil v2 supports macOS and Linux only");
 
-pub(crate) mod age;
 pub mod baseline;
 pub mod cli;
 pub mod config;
 pub(crate) mod configure;
 pub(crate) mod confine;
+pub mod crypto;
 pub mod envelope;
 pub mod error;
 pub(crate) mod git;
@@ -23,7 +23,6 @@ pub mod runtime;
 pub(crate) mod seal;
 pub mod semantic;
 pub(crate) mod slug;
-pub mod sops;
 pub mod source;
 pub(crate) mod status;
 pub(crate) mod verify;

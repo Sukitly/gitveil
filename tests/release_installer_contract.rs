@@ -17,14 +17,8 @@ const TARGETS: [(&str, &str); 4] = [
     ("linux", "aarch64"),
     ("linux", "x86_64"),
 ];
-const INSTALL_FILES: [(&str, u32); 8] = [
+const INSTALL_FILES: [(&str, u32); 2] = [
     ("share/licenses/gitveil/LICENSE", 0o644),
-    ("share/licenses/gitveil/SOPS-MPL-2.0.txt", 0o644),
-    ("share/licenses/gitveil/SOPS-NOTICE.txt", 0o644),
-    ("share/licenses/gitveil/AGE-BSD-3-Clause.txt", 0o644),
-    ("share/licenses/gitveil/AGE-NOTICE.txt", 0o644),
-    ("libexec/gitveil/sops", 0o755),
-    ("libexec/gitveil/age-keygen", 0o755),
     ("bin/gitveil", 0o755),
 ];
 
@@ -146,7 +140,7 @@ exit 99
                 r#"#!/bin/sh
 set -eu
 case "$1" in
-    */payload/libexec/gitveil/sops)
+    */payload/bin/gitveil)
         exit 73
         ;;
 esac
@@ -233,10 +227,8 @@ fn create_archive(
         let path = root.join(relative);
         fs::create_dir_all(path.parent().expect("release member parent"))
             .expect("release member directory");
-        if mutation == CurrentArchiveMutation::SymlinkedSidecar
-            && relative == "libexec/gitveil/age-keygen"
-        {
-            symlink("sops", &path).expect("symlinked sidecar fixture");
+        if mutation == CurrentArchiveMutation::SymlinkedSidecar && relative == "bin/gitveil" {
+            symlink("LICENSE", &path).expect("symlinked member fixture");
         } else if relative.starts_with("share/licenses/") {
             fs::write(&path, format!("fixture {relative}\n")).expect("license fixture");
             fs::set_permissions(&path, fs::Permissions::from_mode(mode))
@@ -400,7 +392,7 @@ fn release_installer_selects_the_current_platform_and_installs_the_complete_layo
         b"profile-canary\n"
     );
     assert!(!fixture.temporary.path().join("sudo-invoked").exists());
-    assert!(!fixture.home.join(".config/sops/age/keys.txt").exists());
+    assert!(!fixture.home.join(".config/gitveil/identity.txt").exists());
 }
 
 #[test]
@@ -468,7 +460,7 @@ fn release_installer_rejects_symlinked_archive_members() {
 
     let output = fixture.run_installer(Some(&prefix), false);
     assert!(!output.status.success());
-    assert!(!prefix.join("libexec/gitveil/age-keygen").exists());
+    assert!(!prefix.join("bin/gitveil").exists());
 }
 
 #[test]

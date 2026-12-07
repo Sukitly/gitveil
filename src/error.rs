@@ -94,10 +94,6 @@ impl SecretBytes {
         &self.0
     }
 
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.0
-    }
-
     pub(crate) fn copy_out(&self) -> Vec<u8> {
         self.0.clone()
     }

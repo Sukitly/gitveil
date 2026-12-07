@@ -1,670 +1,571 @@
-use base64::Engine as _;
+//! Pure Gitveil v2 ciphertext envelope model, validation, and canonical
+//! cryptographic transcript framing.
+//!
+//! Format specification (`*.gitveil`, canonical UTF-8 JSON):
+//! - `version`: `2`
+//! - `format`: `"dotenv" | "json" | "yaml" | "toml"`
+//! - `cipher`: `"xchacha20poly1305"`
+//! - `recipients`: non-empty list of `{ scheme: "age-mlkem768x25519", recipient: "age1pq1...", wrappedKey: "<armored age>" }`
+//! - `data`: JSON tree mirroring the source structure where every scalar leaf
+//!   is a `GV2[<base64url(nonce24 || ciphertext || tag16)>]` token
+//! - `layout`: encrypted layout `GV2[...]` token
+//! - `mac`: 64-char lowercase hex HMAC-SHA256 over the canonical envelope
 
+use std::collections::HashSet;
+
+use base64::Engine as _;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::SourceFormat;
 use crate::recipient::AgeRecipient;
-use crate::source::{Layout, Node, NodePath, PathSegment, Scalar, SourceDocument};
+use crate::source::{NodePath, PathSegment, Scalar};
 
-const DISCRIMINATOR_PREFIX: &str = "gitveil_v1_";
-const FORBIDDEN_SELECTORS: &[&str] = &[
-    "unencrypted_suffix",
-    "encrypted_suffix",
-    "unencrypted_regex",
-    "unencrypted_comment_regex",
-    "encrypted_comment_regex",
-];
+pub const ENVELOPE_VERSION: u32 = 2;
+pub const ENVELOPE_CIPHER: &str = "xchacha20poly1305";
+pub const RECIPIENT_SCHEME: &str = "age-mlkem768x25519";
+pub const LEAF_TOKEN_PREFIX: &str = "GV2[";
+pub const LEAF_TOKEN_SUFFIX: &str = "]";
+pub const LEAF_NONCE_BYTES: usize = 24;
+pub const LEAF_TAG_BYTES: usize = 16;
+pub const MAC_BYTES: usize = 32;
 
-#[derive(Clone)]
-pub struct DecryptedEnvelope {
-    format: SourceFormat,
-    data: Node,
-    layout: Layout,
+const AGE_ARMOR_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
+const AGE_ARMOR_FOOTER: &str = "-----END AGE ENCRYPTED FILE-----";
+
+const SCALAR_TAG_STRING: u8 = 0x01;
+const SCALAR_TAG_INTEGER: u8 = 0x02;
+const SCALAR_TAG_FLOAT: u8 = 0x03;
+const SCALAR_TAG_BOOL: u8 = 0x04;
+const SCALAR_TAG_NULL: u8 = 0x05;
+const SCALAR_TAG_DATETIME: u8 = 0x06;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrappedRecipient {
+    recipient: AgeRecipient,
+    wrapped_key: String,
 }
 
-impl DecryptedEnvelope {
-    pub fn from_source(source: &SourceDocument) -> Result<Self, EnvelopeError> {
+impl WrappedRecipient {
+    pub fn new(recipient: AgeRecipient, wrapped_key: String) -> Result<Self, EnvelopeError> {
+        validate_wrapped_key(&wrapped_key)?;
         Ok(Self {
-            format: source.format(),
-            data: source.root().clone(),
-            layout: source.layout().clone(),
+            recipient,
+            wrapped_key,
         })
     }
 
-    pub fn from_yaml(input: &[u8], expected_format: SourceFormat) -> Result<Self, EnvelopeError> {
-        let text = std::str::from_utf8(input).map_err(|_| EnvelopeError::NonUtf8)?;
-        let value: yaml_serde::Value =
-            yaml_serde::from_str(text).map_err(|error| EnvelopeError::Yaml(error.to_string()))?;
-        let mapping = value
-            .as_mapping()
-            .ok_or(EnvelopeError::InvalidStructure("root must be a mapping"))?;
-        if mapping.len() != 1 {
-            return Err(EnvelopeError::InvalidStructure(
-                "decrypted envelope must contain one discriminator",
-            ));
-        }
-        let discriminator = discriminator(expected_format);
-        let body = mapping
-            .get(yaml_serde::Value::String(discriminator))
-            .and_then(yaml_serde::Value::as_mapping)
-            .ok_or(EnvelopeError::FormatMismatch)?;
-        let data = body
-            .get(yaml_serde::Value::String("data".to_owned()))
-            .ok_or(EnvelopeError::MissingField("data"))?;
-        let layout = body
-            .get(yaml_serde::Value::String("layout".to_owned()))
-            .and_then(yaml_serde::Value::as_str)
-            .ok_or(EnvelopeError::MissingField("layout"))?;
-        let layout = serde_json::from_str::<Layout>(layout)
-            .map_err(|error| EnvelopeError::Layout(error.to_string()))?;
-        let type_paths = body
-            .get(yaml_serde::Value::String("types".to_owned()))
-            .map(parse_type_paths)
-            .transpose()?
-            .unwrap_or_default();
-        Ok(Self {
-            format: expected_format,
-            data: node_from_yaml(data, &NodePath::root(), &type_paths)?,
-            layout,
-        })
+    pub fn recipient(&self) -> &AgeRecipient {
+        &self.recipient
     }
 
-    pub fn to_yaml(&self) -> Result<Vec<u8>, EnvelopeError> {
-        let mut body = yaml_serde::Mapping::new();
-        body.insert(
-            yaml_serde::Value::String("data".to_owned()),
-            node_to_yaml(&self.data)?,
-        );
-        body.insert(
-            yaml_serde::Value::String("layout".to_owned()),
-            yaml_serde::Value::String(
-                serde_json::to_string(&self.layout)
-                    .map_err(|error| EnvelopeError::Layout(error.to_string()))?,
-            ),
-        );
-        let type_paths = collect_type_paths(&self.data);
-        if !type_paths.is_empty() {
-            let mut types = yaml_serde::Mapping::new();
-            for (path, scalar_type) in type_paths {
-                let mut marker = yaml_serde::Mapping::new();
-                marker.insert(
-                    yaml_serde::Value::String(scalar_type.as_str().to_owned()),
-                    yaml_serde::Value::Mapping(yaml_serde::Mapping::new()),
-                );
-                types.insert(
-                    yaml_serde::Value::String(path),
-                    yaml_serde::Value::Mapping(marker),
-                );
-            }
-            body.insert(
-                yaml_serde::Value::String("types".to_owned()),
-                yaml_serde::Value::Mapping(types),
-            );
-        }
-        let mut root = yaml_serde::Mapping::new();
-        root.insert(
-            yaml_serde::Value::String(discriminator(self.format)),
-            yaml_serde::Value::Mapping(body),
-        );
-        yaml_serde::to_string(&yaml_serde::Value::Mapping(root))
-            .map(String::into_bytes)
-            .map_err(|error| EnvelopeError::Yaml(error.to_string()))
-    }
-
-    pub fn into_source(self) -> Result<SourceDocument, EnvelopeError> {
-        Ok(SourceDocument::new(self.format, self.data, self.layout))
+    pub fn wrapped_key(&self) -> &str {
+        &self.wrapped_key
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncryptedNode {
+    Mapping(IndexMap<String, EncryptedNode>),
+    Sequence(Vec<EncryptedNode>),
+    Leaf(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CiphertextEnvelope {
     format: SourceFormat,
-    key_paths: Vec<String>,
-    leaves: indexmap::IndexMap<String, String>,
-    layout_ciphertext: String,
+    recipients: Vec<WrappedRecipient>,
     age_recipients: Vec<AgeRecipient>,
+    data: EncryptedNode,
+    layout: String,
+    mac: String,
+    leaves: IndexMap<String, String>,
+    leaf_entries: Vec<(NodePath, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEnvelope {
+    version: u32,
+    format: String,
+    cipher: String,
+    recipients: Vec<RawRecipient>,
+    data: serde_json::Value,
+    layout: String,
+    mac: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecipient {
+    scheme: String,
+    recipient: String,
+    #[serde(rename = "wrappedKey")]
+    wrapped_key: String,
+}
+
+#[derive(Serialize)]
+struct SerializedEnvelope<'a> {
+    version: u32,
+    format: &'a str,
+    cipher: &'a str,
+    recipients: Vec<SerializedRecipient<'a>>,
+    data: serde_json::Value,
+    layout: &'a str,
+    mac: &'a str,
+}
+
+#[derive(Serialize)]
+struct SerializedRecipient<'a> {
+    scheme: &'a str,
+    recipient: &'a str,
+    #[serde(rename = "wrappedKey")]
+    wrapped_key: &'a str,
 }
 
 impl CiphertextEnvelope {
-    /// Detects the source format carried by an envelope's discriminator.
-    ///
-    /// Ciphertext files are self-describing: the `gitveil_v1_<format>` root
-    /// key names the source format, so read paths never depend on external
-    /// declarations.
-    pub fn detect_format(input: &[u8]) -> Result<SourceFormat, EnvelopeError> {
-        let text = std::str::from_utf8(input).map_err(|_| EnvelopeError::NonUtf8)?;
-        let value: yaml_serde::Value =
-            yaml_serde::from_str(text).map_err(|error| EnvelopeError::Yaml(error.to_string()))?;
-        let root = value
-            .as_mapping()
-            .ok_or(EnvelopeError::InvalidStructure("root must be a mapping"))?;
-        for format in SourceFormat::ALL {
-            if root.contains_key(yaml_serde::Value::String(discriminator(format))) {
-                return Ok(format);
-            }
+    /// Constructs a validated envelope from already-encrypted components.
+    pub(crate) fn from_parts(
+        format: SourceFormat,
+        recipients: Vec<WrappedRecipient>,
+        data: EncryptedNode,
+        layout: String,
+        mac: String,
+    ) -> Result<Self, EnvelopeError> {
+        if recipients.is_empty() {
+            return Err(EnvelopeError::InvalidMetadata("recipient list is empty"));
         }
-        Err(EnvelopeError::FormatMismatch)
-    }
-
-    pub fn parse(input: &[u8], expected_format: SourceFormat) -> Result<Self, EnvelopeError> {
-        let text = std::str::from_utf8(input).map_err(|_| EnvelopeError::NonUtf8)?;
-        let value: yaml_serde::Value =
-            yaml_serde::from_str(text).map_err(|error| EnvelopeError::Yaml(error.to_string()))?;
-        let root = value
-            .as_mapping()
-            .ok_or(EnvelopeError::InvalidStructure("root must be a mapping"))?;
-        if root.len() != 2 {
-            return Err(EnvelopeError::InvalidStructure(
-                "ciphertext envelope must contain discriminator and sops metadata",
-            ));
-        }
-        let body = root
-            .get(yaml_serde::Value::String(discriminator(expected_format)))
-            .and_then(yaml_serde::Value::as_mapping)
-            .ok_or(EnvelopeError::FormatMismatch)?;
-        if !(2..=3).contains(&body.len()) {
-            return Err(EnvelopeError::InvalidStructure(
-                "envelope body must contain data, layout, and optional types",
-            ));
-        }
-        for key in body.keys() {
-            let Some(key) = key.as_str() else {
-                return Err(EnvelopeError::InvalidStructure(
-                    "envelope body key must be a string",
-                ));
-            };
-            if !matches!(key, "data" | "layout" | "types") {
-                return Err(EnvelopeError::InvalidStructure(
-                    "envelope body contains an unknown field",
+        let mut seen = HashSet::with_capacity(recipients.len());
+        let mut age_recipients = Vec::with_capacity(recipients.len());
+        for entry in &recipients {
+            validate_wrapped_key(entry.wrapped_key())?;
+            if !seen.insert(entry.recipient().as_str()) {
+                return Err(EnvelopeError::InvalidMetadata(
+                    "recipient list contains a duplicate recipient",
                 ));
             }
+            age_recipients.push(entry.recipient().clone());
         }
-        let data = body
-            .get(yaml_serde::Value::String("data".to_owned()))
-            .ok_or(EnvelopeError::MissingField("data"))?;
-        let layout = body
-            .get(yaml_serde::Value::String("layout".to_owned()))
-            .and_then(yaml_serde::Value::as_str)
-            .ok_or(EnvelopeError::MissingField("layout"))?;
-        if !is_encrypted_scalar(layout) {
+        if !is_valid_leaf_token(&layout) {
             return Err(EnvelopeError::PlaintextLeaf(
                 NodePath::root().child_key("layout"),
             ));
         }
-        if let Some(types) = body.get(yaml_serde::Value::String("types".to_owned())) {
-            parse_type_paths(types)?;
-        }
-        let mut key_paths = Vec::new();
-        let mut leaves = indexmap::IndexMap::new();
-        validate_encrypted_tree(data, &NodePath::root(), &mut key_paths, &mut leaves)?;
-
-        let metadata = root
-            .get(yaml_serde::Value::String("sops".to_owned()))
-            .and_then(yaml_serde::Value::as_mapping)
-            .ok_or(EnvelopeError::MissingField("sops"))?;
-        let age_recipients = validate_metadata(metadata)?;
-        for key in root.keys() {
-            let Some(key) = key.as_str() else {
-                return Err(EnvelopeError::InvalidStructure("root key must be a string"));
-            };
-            if key != "sops" && key != discriminator(expected_format) {
-                return Err(EnvelopeError::UnsupportedVersion);
-            }
-        }
-
+        validate_mac_hex(&mac)?;
+        let mut leaves = IndexMap::new();
+        let mut leaf_entries = Vec::new();
+        collect_encrypted_leaves(&data, &NodePath::root(), &mut leaves, &mut leaf_entries)?;
         Ok(Self {
-            format: expected_format,
-            key_paths,
-            leaves,
-            layout_ciphertext: layout.to_owned(),
+            format,
+            recipients,
             age_recipients,
+            data,
+            layout,
+            mac,
+            leaves,
+            leaf_entries,
         })
+    }
+
+    /// Parses and validates a Gitveil v2 ciphertext envelope without requiring
+    /// any private key.
+    pub fn parse_any(input: &[u8]) -> Result<Self, EnvelopeError> {
+        let text = std::str::from_utf8(input).map_err(|_| EnvelopeError::NonUtf8)?;
+        let raw: RawEnvelope =
+            serde_json::from_str(text).map_err(|error| EnvelopeError::Json(error.to_string()))?;
+        if raw.version != ENVELOPE_VERSION {
+            return Err(EnvelopeError::UnsupportedVersion(raw.version));
+        }
+        let format = raw
+            .format
+            .parse::<SourceFormat>()
+            .map_err(|_| EnvelopeError::FormatMismatch)?;
+        if raw.cipher != ENVELOPE_CIPHER {
+            return Err(EnvelopeError::UnsupportedCipher(raw.cipher));
+        }
+        if raw.recipients.is_empty() {
+            return Err(EnvelopeError::InvalidMetadata("recipient list is empty"));
+        }
+        let mut recipients = Vec::with_capacity(raw.recipients.len());
+        let mut seen = HashSet::with_capacity(raw.recipients.len());
+        for item in raw.recipients {
+            if item.scheme != RECIPIENT_SCHEME {
+                return Err(EnvelopeError::InvalidMetadata(
+                    "only age-mlkem768x25519 recipients are supported",
+                ));
+            }
+            let recipient = AgeRecipient::new(&item.recipient)
+                .map_err(|_| EnvelopeError::InvalidMetadata("age recipient is invalid"))?;
+            if !seen.insert(recipient.clone()) {
+                return Err(EnvelopeError::InvalidMetadata(
+                    "recipient list contains a duplicate recipient",
+                ));
+            }
+            recipients.push(WrappedRecipient::new(recipient, item.wrapped_key)?);
+        }
+        let data = parse_encrypted_node(&raw.data, &NodePath::root())?;
+        Self::from_parts(format, recipients, data, raw.layout, raw.mac)
+    }
+
+    /// Detects the source format carried by a v2 ciphertext envelope.
+    pub fn detect_format(input: &[u8]) -> Result<SourceFormat, EnvelopeError> {
+        Self::parse_any(input).map(|envelope| envelope.format)
+    }
+
+    /// Parses and validates an envelope while asserting its declared format.
+    pub fn parse(input: &[u8], expected_format: SourceFormat) -> Result<Self, EnvelopeError> {
+        let envelope = Self::parse_any(input)?;
+        if envelope.format != expected_format {
+            return Err(EnvelopeError::FormatMismatch);
+        }
+        Ok(envelope)
+    }
+
+    /// Serializes the envelope as canonical pretty-printed JSON with a
+    /// trailing newline.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
+        let serialized = SerializedEnvelope {
+            version: ENVELOPE_VERSION,
+            format: self.format.as_str(),
+            cipher: ENVELOPE_CIPHER,
+            recipients: self
+                .recipients
+                .iter()
+                .map(|entry| SerializedRecipient {
+                    scheme: RECIPIENT_SCHEME,
+                    recipient: entry.recipient().as_str(),
+                    wrapped_key: entry.wrapped_key(),
+                })
+                .collect(),
+            data: encrypted_node_to_json(&self.data),
+            layout: &self.layout,
+            mac: &self.mac,
+        };
+        let mut bytes = serde_json::to_vec_pretty(&serialized)
+            .map_err(|error| EnvelopeError::Json(error.to_string()))?;
+        bytes.push(b'\n');
+        Ok(bytes)
     }
 
     pub const fn format(&self) -> SourceFormat {
         self.format
     }
 
-    pub fn key_paths(&self) -> &[String] {
-        &self.key_paths
-    }
-
-    pub(crate) fn leaf_ciphertexts(&self) -> &indexmap::IndexMap<String, String> {
-        &self.leaves
-    }
-
-    pub(crate) fn layout_ciphertext(&self) -> &str {
-        &self.layout_ciphertext
+    pub fn recipients(&self) -> &[WrappedRecipient] {
+        &self.recipients
     }
 
     pub fn age_recipients(&self) -> &[AgeRecipient] {
         &self.age_recipients
     }
+
+    pub fn data(&self) -> &EncryptedNode {
+        &self.data
+    }
+
+    pub fn layout_ciphertext(&self) -> &str {
+        &self.layout
+    }
+
+    pub fn mac(&self) -> &str {
+        &self.mac
+    }
+
+    /// Map from canonical `NodePath::canonical_key()` to encrypted leaf token.
+    pub fn leaf_ciphertexts(&self) -> &IndexMap<String, String> {
+        &self.leaves
+    }
+
+    /// Ordered `(NodePath, token)` entries for every encrypted leaf in `data`.
+    pub(crate) fn leaf_entries(&self) -> &[(NodePath, String)] {
+        &self.leaf_entries
+    }
+
+    /// Returns the canonical byte transcript authenticated by the envelope MAC.
+    pub fn mac_input(&self) -> Vec<u8> {
+        build_mac_input(self.format, &self.data, &self.layout)
+    }
 }
 
-fn validate_metadata(metadata: &yaml_serde::Mapping) -> Result<Vec<AgeRecipient>, EnvelopeError> {
-    for required in ["mac", "version", "lastmodified", "encrypted_regex"] {
-        if !metadata.contains_key(yaml_serde::Value::String(required.to_owned())) {
-            return Err(EnvelopeError::MissingField(required));
-        }
-    }
-    let mac = metadata
-        .get(yaml_serde::Value::String("mac".to_owned()))
-        .and_then(yaml_serde::Value::as_str)
-        .ok_or(EnvelopeError::MissingField("mac"))?;
-    if !is_encrypted_scalar(mac) {
-        return Err(EnvelopeError::InvalidMetadata("mac is not encrypted"));
-    }
-    let encrypted_regex = metadata
-        .get(yaml_serde::Value::String("encrypted_regex".to_owned()))
-        .and_then(yaml_serde::Value::as_str)
-        .ok_or(EnvelopeError::MissingField("encrypted_regex"))?;
-    if encrypted_regex != ".*" {
-        return Err(EnvelopeError::SelectorDrift);
-    }
-    for selector in FORBIDDEN_SELECTORS {
-        if metadata.contains_key(yaml_serde::Value::String((*selector).to_owned())) {
-            return Err(EnvelopeError::SelectorDrift);
-        }
-    }
-    for unsupported in [
-        "pgp",
-        "kms",
-        "gcp_kms",
-        "azure_kv",
-        "hc_vault",
-        "key_groups",
-    ] {
-        if metadata.contains_key(yaml_serde::Value::String(unsupported.to_owned())) {
-            return Err(EnvelopeError::InvalidMetadata(
-                "only age recipient metadata is supported",
-            ));
-        }
-    }
-    let entries = metadata
-        .get(yaml_serde::Value::String("age".to_owned()))
-        .and_then(yaml_serde::Value::as_sequence)
-        .ok_or(EnvelopeError::InvalidMetadata(
-            "age recipient metadata is missing",
-        ))?;
-    if entries.is_empty() {
-        return Err(EnvelopeError::InvalidMetadata(
-            "age recipient metadata is empty",
-        ));
-    }
-    let mut recipients = Vec::with_capacity(entries.len());
-    let mut seen = std::collections::HashSet::with_capacity(entries.len());
-    for entry in entries {
-        let entry = entry.as_mapping().ok_or(EnvelopeError::InvalidMetadata(
-            "age recipient entry is invalid",
-        ))?;
-        let recipient = entry
-            .get(yaml_serde::Value::String("recipient".to_owned()))
-            .and_then(yaml_serde::Value::as_str)
-            .ok_or(EnvelopeError::InvalidMetadata(
-                "age recipient entry is missing recipient",
-            ))?;
-        let encrypted_key = entry
-            .get(yaml_serde::Value::String("enc".to_owned()))
-            .and_then(yaml_serde::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or(EnvelopeError::InvalidMetadata(
-                "age recipient entry is missing encrypted data key",
-            ))?;
-        let _ = encrypted_key;
-        let recipient = AgeRecipient::new(recipient)
-            .map_err(|_| EnvelopeError::InvalidMetadata("age recipient is invalid"))?;
-        if !seen.insert(recipient.clone()) {
-            return Err(EnvelopeError::InvalidMetadata(
-                "age recipient metadata contains a duplicate",
-            ));
-        }
-        recipients.push(recipient);
-    }
-    Ok(recipients)
+/// Builds the unambiguous length-prefixed MAC transcript covering envelope
+/// version, source format, cipher identifier, ordered encrypted data tree, and
+/// encrypted layout token.
+pub(crate) fn build_mac_input(
+    format: SourceFormat,
+    data: &EncryptedNode,
+    layout_token: &str,
+) -> Vec<u8> {
+    let mut buffer = Vec::with_capacity(256);
+    push_bytes(&mut buffer, b"gitveil-v2-mac");
+    buffer.extend_from_slice(&ENVELOPE_VERSION.to_be_bytes());
+    push_bytes(&mut buffer, format.as_str().as_bytes());
+    push_bytes(&mut buffer, ENVELOPE_CIPHER.as_bytes());
+    encode_encrypted_node_for_mac(data, &mut buffer);
+    buffer.push(0xF0);
+    push_bytes(&mut buffer, layout_token.as_bytes());
+    buffer
 }
 
-fn validate_encrypted_tree(
-    value: &yaml_serde::Value,
+/// Builds the unambiguous length-prefixed AAD binding a leaf ciphertext to the
+/// envelope version, source format, and exact `NodePath` segments.
+pub(crate) fn leaf_aad(format: SourceFormat, path: &NodePath) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(64);
+    push_bytes(&mut aad, b"gitveil-v2-leaf");
+    aad.extend_from_slice(&ENVELOPE_VERSION.to_be_bytes());
+    push_bytes(&mut aad, format.as_str().as_bytes());
+    let segments = path.segments();
+    aad.extend_from_slice(&(segments.len() as u64).to_be_bytes());
+    for segment in segments {
+        match segment {
+            PathSegment::Key(key) => {
+                aad.push(0x01);
+                push_bytes(&mut aad, key.as_bytes());
+            }
+            PathSegment::Index(index) => {
+                aad.push(0x02);
+                aad.extend_from_slice(&(*index as u64).to_be_bytes());
+            }
+        }
+    }
+    aad
+}
+
+/// Builds the unambiguous length-prefixed AAD binding the encrypted layout
+/// blob to the envelope version and source format.
+pub(crate) fn layout_aad(format: SourceFormat) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(48);
+    push_bytes(&mut aad, b"gitveil-v2-layout");
+    aad.extend_from_slice(&ENVELOPE_VERSION.to_be_bytes());
+    push_bytes(&mut aad, format.as_str().as_bytes());
+    aad
+}
+
+/// Encodes a typed scalar into its tagged binary plaintext representation.
+pub(crate) fn encode_scalar(scalar: &Scalar) -> Vec<u8> {
+    match scalar {
+        Scalar::String(value) => tagged_bytes(SCALAR_TAG_STRING, value.as_bytes()),
+        Scalar::Integer(value) => tagged_bytes(SCALAR_TAG_INTEGER, value.as_bytes()),
+        Scalar::Float(value) => tagged_bytes(SCALAR_TAG_FLOAT, value.as_bytes()),
+        Scalar::Bool(value) => vec![SCALAR_TAG_BOOL, u8::from(*value)],
+        Scalar::Null => vec![SCALAR_TAG_NULL],
+        Scalar::DateTime(value) => tagged_bytes(SCALAR_TAG_DATETIME, value.as_bytes()),
+    }
+}
+
+/// Decodes a tagged binary plaintext payload back into a typed `Scalar`.
+pub(crate) fn decode_scalar(bytes: &[u8]) -> Result<Scalar, EnvelopeError> {
+    let Some((&tag, payload)) = bytes.split_first() else {
+        return Err(EnvelopeError::InvalidScalar);
+    };
+    match tag {
+        SCALAR_TAG_STRING => std::str::from_utf8(payload)
+            .map(|value| Scalar::String(value.to_owned()))
+            .map_err(|_| EnvelopeError::InvalidScalar),
+        SCALAR_TAG_INTEGER => std::str::from_utf8(payload)
+            .map(|value| Scalar::Integer(value.to_owned()))
+            .map_err(|_| EnvelopeError::InvalidScalar),
+        SCALAR_TAG_FLOAT => std::str::from_utf8(payload)
+            .map(|value| Scalar::Float(value.to_owned()))
+            .map_err(|_| EnvelopeError::InvalidScalar),
+        SCALAR_TAG_BOOL => match payload {
+            [0] => Ok(Scalar::Bool(false)),
+            [1] => Ok(Scalar::Bool(true)),
+            _ => Err(EnvelopeError::InvalidScalar),
+        },
+        SCALAR_TAG_NULL if payload.is_empty() => Ok(Scalar::Null),
+        SCALAR_TAG_DATETIME => std::str::from_utf8(payload)
+            .map(|value| Scalar::DateTime(value.to_owned()))
+            .map_err(|_| EnvelopeError::InvalidScalar),
+        _ => Err(EnvelopeError::InvalidScalar),
+    }
+}
+
+/// Formats a 24-byte nonce and AEAD ciphertext+tag into a `GV2[...]` token.
+pub(crate) fn encode_leaf_token(nonce: &[u8; LEAF_NONCE_BYTES], ciphertext: &[u8]) -> String {
+    let mut raw = Vec::with_capacity(LEAF_NONCE_BYTES + ciphertext.len());
+    raw.extend_from_slice(nonce);
+    raw.extend_from_slice(ciphertext);
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
+    format!("{LEAF_TOKEN_PREFIX}{encoded}{LEAF_TOKEN_SUFFIX}")
+}
+
+/// Decodes a `GV2[...]` token into `(nonce24, ciphertext_with_tag)`.
+pub(crate) fn decode_leaf_token(
+    token: &str,
+) -> Result<([u8; LEAF_NONCE_BYTES], Vec<u8>), EnvelopeError> {
+    let Some(inner) = token
+        .strip_prefix(LEAF_TOKEN_PREFIX)
+        .and_then(|rest| rest.strip_suffix(LEAF_TOKEN_SUFFIX))
+    else {
+        return Err(EnvelopeError::InvalidToken);
+    };
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(inner)
+        .map_err(|_| EnvelopeError::InvalidToken)?;
+    if raw.len() < LEAF_NONCE_BYTES + LEAF_TAG_BYTES {
+        return Err(EnvelopeError::InvalidToken);
+    }
+    let mut nonce = [0_u8; LEAF_NONCE_BYTES];
+    nonce.copy_from_slice(&raw[..LEAF_NONCE_BYTES]);
+    Ok((nonce, raw[LEAF_NONCE_BYTES..].to_vec()))
+}
+
+pub(crate) fn is_valid_leaf_token(token: &str) -> bool {
+    decode_leaf_token(token).is_ok()
+}
+
+fn tagged_bytes(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + payload.len());
+    out.push(tag);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn push_bytes(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    buffer.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    buffer.extend_from_slice(bytes);
+}
+
+fn encode_encrypted_node_for_mac(node: &EncryptedNode, buffer: &mut Vec<u8>) {
+    match node {
+        EncryptedNode::Mapping(entries) => {
+            buffer.push(0x01);
+            buffer.extend_from_slice(&(entries.len() as u64).to_be_bytes());
+            for (key, value) in entries {
+                push_bytes(buffer, key.as_bytes());
+                encode_encrypted_node_for_mac(value, buffer);
+            }
+        }
+        EncryptedNode::Sequence(items) => {
+            buffer.push(0x02);
+            buffer.extend_from_slice(&(items.len() as u64).to_be_bytes());
+            for item in items {
+                encode_encrypted_node_for_mac(item, buffer);
+            }
+        }
+        EncryptedNode::Leaf(token) => {
+            buffer.push(0x03);
+            push_bytes(buffer, token.as_bytes());
+        }
+    }
+}
+
+fn parse_encrypted_node(
+    value: &serde_json::Value,
     path: &NodePath,
-    key_paths: &mut Vec<String>,
-    leaves: &mut indexmap::IndexMap<String, String>,
-) -> Result<(), EnvelopeError> {
+) -> Result<EncryptedNode, EnvelopeError> {
     match value {
-        yaml_serde::Value::Mapping(mapping) => {
-            for (key, value) in mapping {
-                let Some(key) = key.as_str() else {
-                    return Err(EnvelopeError::InvalidStructure(
-                        "data mapping key must be a string",
-                    ));
-                };
-                let child = path.child_key(key);
-                key_paths.push(child.to_string());
-                validate_encrypted_tree(value, &child, key_paths, leaves)?;
+        serde_json::Value::Object(map) => {
+            let mut entries = IndexMap::with_capacity(map.len());
+            for (key, child) in map {
+                let child_path = path.child_key(key);
+                entries.insert(key.clone(), parse_encrypted_node(child, &child_path)?);
             }
-            Ok(())
+            Ok(EncryptedNode::Mapping(entries))
         }
-        yaml_serde::Value::Sequence(sequence) => {
-            for (index, value) in sequence.iter().enumerate() {
-                validate_encrypted_tree(value, &path.child_index(index), key_paths, leaves)?;
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                out.push(parse_encrypted_node(item, &path.child_index(index))?);
             }
-            Ok(())
+            Ok(EncryptedNode::Sequence(out))
         }
-        yaml_serde::Value::String(value) if is_encrypted_scalar(value) => {
-            leaves.insert(path.to_string(), value.clone());
-            Ok(())
-        }
-        yaml_serde::Value::Tagged(tagged) => {
-            validate_encrypted_tree(&tagged.value, path, key_paths, leaves)
+        serde_json::Value::String(token) if is_valid_leaf_token(token) => {
+            Ok(EncryptedNode::Leaf(token.clone()))
         }
         _ => Err(EnvelopeError::PlaintextLeaf(path.clone())),
     }
 }
 
-fn is_encrypted_scalar(value: &str) -> bool {
-    let Some(inner) = value
-        .strip_prefix("ENC[AES256_GCM,")
-        .and_then(|value| value.strip_suffix(']'))
-    else {
-        return false;
-    };
-    let fields = inner.split(',').collect::<Vec<_>>();
-    fields.len() == 4
-        && fields[0]
-            .strip_prefix("data:")
-            .is_some_and(|value| !value.is_empty())
-        && fields[1]
-            .strip_prefix("iv:")
-            .is_some_and(|value| !value.is_empty())
-        && fields[2]
-            .strip_prefix("tag:")
-            .is_some_and(|value| !value.is_empty())
-        && fields[3].strip_prefix("type:").is_some_and(|value| {
-            matches!(
-                value,
-                "str" | "int" | "float" | "bool" | "bytes" | "comment" | "null"
-            )
-        })
-}
-
-fn discriminator(format: SourceFormat) -> String {
-    format!("{DISCRIMINATOR_PREFIX}{}", format.as_str())
-}
-
-fn node_to_yaml(node: &Node) -> Result<yaml_serde::Value, EnvelopeError> {
+fn encrypted_node_to_json(node: &EncryptedNode) -> serde_json::Value {
     match node {
-        Node::Mapping(values) => {
-            let mut mapping = yaml_serde::Mapping::new();
-            for (key, value) in values {
-                mapping.insert(yaml_serde::Value::String(key.clone()), node_to_yaml(value)?);
+        EncryptedNode::Mapping(entries) => {
+            let mut map = serde_json::Map::with_capacity(entries.len());
+            for (key, value) in entries {
+                map.insert(key.clone(), encrypted_node_to_json(value));
             }
-            Ok(yaml_serde::Value::Mapping(mapping))
+            serde_json::Value::Object(map)
         }
-        Node::Sequence(values) => values
-            .iter()
-            .map(node_to_yaml)
-            .collect::<Result<Vec<_>, _>>()
-            .map(yaml_serde::Value::Sequence),
-        Node::Scalar(Scalar::String(value)) => Ok(yaml_serde::Value::String(value.clone())),
-        Node::Scalar(Scalar::DateTime(value)) => Ok(yaml_serde::Value::String(format!(
-            "gitveil:datetime:{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes())
-        ))),
-        Node::Scalar(Scalar::Integer(value)) => Ok(yaml_serde::Value::String(format!(
-            "gitveil:integer:{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes())
-        ))),
-        Node::Scalar(Scalar::Float(value)) => Ok(yaml_serde::Value::String(format!(
-            "gitveil:float:{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes())
-        ))),
-        Node::Scalar(Scalar::Bool(value)) => Ok(yaml_serde::Value::Bool(*value)),
-        Node::Scalar(Scalar::Null) => Ok(yaml_serde::Value::String("gitveil:null".to_owned())),
-        Node::Tagged { tag, value } => Ok(yaml_serde::Value::Tagged(Box::new(
-            yaml_serde::value::TaggedValue {
-                tag: yaml_serde::value::Tag::new(tag),
-                value: node_to_yaml(value)?,
-            },
-        ))),
+        EncryptedNode::Sequence(items) => {
+            serde_json::Value::Array(items.iter().map(encrypted_node_to_json).collect())
+        }
+        EncryptedNode::Leaf(token) => serde_json::Value::String(token.clone()),
     }
 }
 
-fn node_from_yaml(
-    value: &yaml_serde::Value,
+fn collect_encrypted_leaves(
+    node: &EncryptedNode,
     path: &NodePath,
-    type_paths: &std::collections::HashMap<String, InternalScalarType>,
-) -> Result<Node, EnvelopeError> {
-    match value {
-        yaml_serde::Value::Mapping(mapping) => {
-            let mut values = indexmap::IndexMap::with_capacity(mapping.len());
-            for (key, value) in mapping {
-                let key = key
-                    .as_str()
-                    .ok_or_else(|| EnvelopeError::UnsupportedKey(path.clone()))?;
-                if values.contains_key(key) {
-                    return Err(EnvelopeError::DuplicateKey(path.child_key(key)));
-                }
-                values.insert(
-                    key.to_owned(),
-                    node_from_yaml(value, &path.child_key(key), type_paths)?,
-                );
+    leaves: &mut IndexMap<String, String>,
+    leaf_entries: &mut Vec<(NodePath, String)>,
+) -> Result<(), EnvelopeError> {
+    match node {
+        EncryptedNode::Mapping(entries) => {
+            for (key, child) in entries {
+                collect_encrypted_leaves(child, &path.child_key(key), leaves, leaf_entries)?;
             }
-            Ok(Node::Mapping(values))
+            Ok(())
         }
-        yaml_serde::Value::Sequence(sequence) => sequence
-            .iter()
-            .enumerate()
-            .map(|(index, value)| node_from_yaml(value, &path.child_index(index), type_paths))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Node::Sequence),
-        yaml_serde::Value::String(value)
-            if type_paths.get(&encode_path(path)) == Some(&InternalScalarType::DateTime) =>
-        {
-            let encoded = value
-                .strip_prefix("gitveil:datetime:")
-                .ok_or(EnvelopeError::InvalidScalar)?;
-            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(encoded)
-                .map_err(|_| EnvelopeError::InvalidScalar)?;
-            let decoded = String::from_utf8(decoded).map_err(|_| EnvelopeError::InvalidScalar)?;
-            Ok(Node::Scalar(Scalar::DateTime(decoded)))
-        }
-        yaml_serde::Value::String(value)
-            if type_paths.get(&encode_path(path)) == Some(&InternalScalarType::Null) =>
-        {
-            if value != "gitveil:null" {
-                return Err(EnvelopeError::InvalidScalar);
+        EncryptedNode::Sequence(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_encrypted_leaves(item, &path.child_index(index), leaves, leaf_entries)?;
             }
-            Ok(Node::Scalar(Scalar::Null))
+            Ok(())
         }
-        yaml_serde::Value::String(value)
-            if type_paths.get(&encode_path(path)) == Some(&InternalScalarType::Integer) =>
-        {
-            decode_typed_number(value, "gitveil:integer:")
-                .map(Scalar::Integer)
-                .map(Node::Scalar)
-        }
-        yaml_serde::Value::String(value)
-            if type_paths.get(&encode_path(path)) == Some(&InternalScalarType::Float) =>
-        {
-            decode_typed_number(value, "gitveil:float:")
-                .map(Scalar::Float)
-                .map(Node::Scalar)
-        }
-        yaml_serde::Value::String(value) => Ok(Node::Scalar(Scalar::String(value.clone()))),
-        yaml_serde::Value::Number(value) => {
-            let value = value.to_string();
-            if value.contains(['.', 'e', 'E']) {
-                Ok(Node::Scalar(Scalar::Float(value)))
-            } else {
-                Ok(Node::Scalar(Scalar::Integer(value)))
+        EncryptedNode::Leaf(token) => {
+            if !is_valid_leaf_token(token) {
+                return Err(EnvelopeError::PlaintextLeaf(path.clone()));
             }
-        }
-        yaml_serde::Value::Bool(value) => Ok(Node::Scalar(Scalar::Bool(*value))),
-        yaml_serde::Value::Null => Ok(Node::Scalar(Scalar::Null)),
-        yaml_serde::Value::Tagged(tagged) => Ok(Node::Tagged {
-            tag: tagged.tag.to_string(),
-            value: Box::new(node_from_yaml(&tagged.value, path, type_paths)?),
-        }),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InternalScalarType {
-    DateTime,
-    Integer,
-    Float,
-    Null,
-}
-
-impl InternalScalarType {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::DateTime => "datetime",
-            Self::Integer => "integer",
-            Self::Float => "float",
-            Self::Null => "null",
+            leaves.insert(path.canonical_key(), token.clone());
+            leaf_entries.push((path.clone(), token.clone()));
+            Ok(())
         }
     }
 }
 
-fn decode_typed_number(value: &str, prefix: &str) -> Result<String, EnvelopeError> {
-    let encoded = value
-        .strip_prefix(prefix)
-        .ok_or(EnvelopeError::InvalidScalar)?;
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(encoded)
-        .map_err(|_| EnvelopeError::InvalidScalar)?;
-    String::from_utf8(decoded).map_err(|_| EnvelopeError::InvalidScalar)
+fn validate_wrapped_key(value: &str) -> Result<(), EnvelopeError> {
+    let trimmed = value.trim();
+    if trimmed.starts_with(AGE_ARMOR_HEADER) && trimmed.ends_with(AGE_ARMOR_FOOTER) {
+        Ok(())
+    } else {
+        Err(EnvelopeError::InvalidMetadata(
+            "wrappedKey must be an ASCII-armored age block",
+        ))
+    }
 }
 
-fn collect_type_paths(node: &Node) -> Vec<(String, InternalScalarType)> {
-    fn collect(node: &Node, path: &NodePath, output: &mut Vec<(String, InternalScalarType)>) {
-        match node {
-            Node::Mapping(values) => {
-                for (key, value) in values {
-                    collect(value, &path.child_key(key), output);
-                }
-            }
-            Node::Sequence(values) => {
-                for (index, value) in values.iter().enumerate() {
-                    collect(value, &path.child_index(index), output);
-                }
-            }
-            Node::Scalar(Scalar::DateTime(_)) => {
-                output.push((encode_path(path), InternalScalarType::DateTime));
-            }
-            Node::Scalar(Scalar::Integer(_)) => {
-                output.push((encode_path(path), InternalScalarType::Integer));
-            }
-            Node::Scalar(Scalar::Float(_)) => {
-                output.push((encode_path(path), InternalScalarType::Float));
-            }
-            Node::Scalar(Scalar::Null) => {
-                output.push((encode_path(path), InternalScalarType::Null));
-            }
-            Node::Tagged { value, .. } => collect(value, path, output),
-            Node::Scalar(_) => {}
-        }
+fn validate_mac_hex(mac: &str) -> Result<(), EnvelopeError> {
+    if mac.len() != MAC_BYTES * 2
+        || !mac
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(EnvelopeError::InvalidMetadata(
+            "mac must be 64 lowercase hexadecimal characters",
+        ));
     }
-
-    let mut output = Vec::new();
-    collect(node, &NodePath::root(), &mut output);
-    output
-}
-
-fn encode_path(path: &NodePath) -> String {
-    let mut encoded = String::from("$");
-    for segment in path.segments() {
-        encoded.push('/');
-        match segment {
-            PathSegment::Key(key) => {
-                encoded.push_str("k:");
-                encoded.push_str(&key.replace('~', "~0").replace('/', "~1"));
-            }
-            PathSegment::Index(index) => {
-                encoded.push_str("i:");
-                encoded.push_str(&index.to_string());
-            }
-        }
-    }
-    encoded
-}
-
-fn parse_type_paths(
-    value: &yaml_serde::Value,
-) -> Result<std::collections::HashMap<String, InternalScalarType>, EnvelopeError> {
-    let mapping = value
-        .as_mapping()
-        .ok_or(EnvelopeError::InvalidStructure("types must be a mapping"))?;
-    let mut paths = std::collections::HashMap::with_capacity(mapping.len());
-    for (path, marker) in mapping {
-        let path = path.as_str().ok_or(EnvelopeError::InvalidStructure(
-            "type path must be a string",
-        ))?;
-        if !path.starts_with('$')
-            || !path
-                .split('/')
-                .skip(1)
-                .all(|segment| segment.starts_with("k:") || segment.starts_with("i:"))
-        {
-            return Err(EnvelopeError::InvalidStructure("invalid type path"));
-        }
-        let marker = marker.as_mapping().ok_or(EnvelopeError::InvalidStructure(
-            "type marker must be a mapping",
-        ))?;
-        if marker.len() != 1 {
-            return Err(EnvelopeError::InvalidStructure("invalid type marker"));
-        }
-        let (scalar_type, value) = marker
-            .iter()
-            .next()
-            .ok_or(EnvelopeError::InvalidStructure("invalid type marker"))?;
-        let scalar_type = match scalar_type.as_str() {
-            Some("datetime") => InternalScalarType::DateTime,
-            Some("integer") => InternalScalarType::Integer,
-            Some("float") => InternalScalarType::Float,
-            Some("null") => InternalScalarType::Null,
-            _ => return Err(EnvelopeError::InvalidStructure("unknown type marker")),
-        };
-        if !value
-            .as_mapping()
-            .is_some_and(yaml_serde::Mapping::is_empty)
-            || paths.insert(path.to_owned(), scalar_type).is_some()
-        {
-            return Err(EnvelopeError::InvalidStructure(
-                "invalid duplicate type marker",
-            ));
-        }
-    }
-    Ok(paths)
+    Ok(())
 }
 
 #[derive(Debug, Error)]
 pub enum EnvelopeError {
     #[error("envelope is not UTF-8")]
     NonUtf8,
-    #[error("invalid envelope YAML: {0}")]
-    Yaml(String),
-    #[error("invalid envelope layout: {0}")]
-    Layout(String),
-    #[error("invalid envelope structure: {0}")]
-    InvalidStructure(&'static str),
-    #[error("missing envelope field {0}")]
-    MissingField(&'static str),
+    #[error("invalid envelope JSON: {0}")]
+    Json(String),
+    #[error("unsupported envelope version {0}; expected {ENVELOPE_VERSION}")]
+    UnsupportedVersion(u32),
+    #[error("unsupported envelope cipher {0:?}; expected {ENVELOPE_CIPHER:?}")]
+    UnsupportedCipher(String),
     #[error("envelope format does not match managed path")]
     FormatMismatch,
-    #[error("unsupported envelope version")]
-    UnsupportedVersion,
-    #[error("plaintext leaf at {0}")]
+    #[error("plaintext or malformed leaf at {0}")]
     PlaintextLeaf(NodePath),
-    #[error("invalid SOPS metadata: {0}")]
+    #[error("invalid envelope metadata: {0}")]
     InvalidMetadata(&'static str),
-    #[error("SOPS encryption selector does not enforce all-scalar encryption")]
-    SelectorDrift,
-    #[error("unsupported mapping key at {0}")]
-    UnsupportedKey(NodePath),
-    #[error("duplicate key at {0}")]
-    DuplicateKey(NodePath),
-    #[error("invalid typed scalar")]
+    #[error("invalid encrypted leaf token")]
+    InvalidToken,
+    #[error("invalid decrypted scalar payload")]
     InvalidScalar,
 }

@@ -14,32 +14,32 @@ use crate::baseline::BaselineStore;
 use crate::confine;
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::git::Repository;
+use crate::identity;
 use crate::manifest::{MANIFEST_FILE_NAME, Manifest, ManifestEntry, ResolvedManifestEntry};
 use crate::path::ManagedPath;
 use crate::profile::ProfileName;
 use crate::runtime::{OperationLock, PrivateRuntime, acquire_lock};
-use crate::sops::{SopsBinary, SopsClient, SopsPaths};
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Workspace {
     root: PathBuf,
+    current: PathBuf,
     manifest: Manifest,
     repository: Option<Repository>,
     runtime: PrivateRuntime,
     _ephemeral: Option<tempfile::TempDir>,
-    gitveil_binary: PathBuf,
 }
 
 impl Workspace {
-    pub(crate) fn discover(start: &Path, gitveil_binary: &Path) -> Result<Self> {
+    pub(crate) fn discover(start: &Path) -> Result<Self> {
         let (root, repository) = match Repository::discover(start) {
             Ok(repository) => {
                 let root = repository.root().to_path_buf();
                 if !root.join(MANIFEST_FILE_NAME).is_file() {
                     return Err(GitveilError::configuration(format!(
                         "{MANIFEST_FILE_NAME} not found at the repository root; \
-                         create it to declare managed files"
+                         run gitveil init first"
                     )));
                 }
                 (root, Some(repository))
@@ -65,11 +65,11 @@ impl Workspace {
         };
         Ok(Self {
             root,
+            current: start.to_path_buf(),
             manifest,
             repository,
             runtime,
             _ephemeral: ephemeral,
-            gitveil_binary: gitveil_binary.to_path_buf(),
         })
     }
 
@@ -157,18 +157,9 @@ impl Workspace {
             .map(|repository| BaselineStore::new(repository.runtime_path().join("state")))
     }
 
-    /// Creates the SOPS adapter after the caller acquires the operation lock;
-    /// lock acquisition removes stale runtime files before the adapter writes
-    /// its private neutral configuration.
-    pub(crate) fn sops(&self) -> Result<SopsClient> {
-        SopsClient::new(
-            SopsBinary::discover(None, &self.gitveil_binary)?,
-            SopsPaths {
-                repository: self.root.clone(),
-                gitveil_binary: self.gitveil_binary.clone(),
-            },
-            self.runtime.clone(),
-        )
+    /// Loads post-quantum identities from the configured identity file.
+    pub(crate) fn identities(&self) -> Result<Vec<age::pq::Identity>> {
+        identity::load_identities(&self.current, None)
     }
 
     pub(crate) fn lock(&self) -> Result<OperationLock> {
@@ -177,7 +168,7 @@ impl Workspace {
 }
 
 /// Single source of the ciphertext write policy (mode `0644`, confinement,
-/// atomic replacement) for every writer of managed ciphertext files.
+/// atomic replacement, directory sync) for every writer of managed ciphertext.
 pub(crate) fn write_ciphertext_file(root: &Path, path: &ManagedPath, bytes: &[u8]) -> Result<()> {
     write_managed_file(root, path, bytes, 0o644)
 }
@@ -203,6 +194,6 @@ fn find_manifest_root(start: &Path) -> Result<PathBuf> {
     }
     Err(GitveilError::configuration(format!(
         "{MANIFEST_FILE_NAME} not found in this directory or any parent; \
-         create it to declare managed files"
+         run gitveil init first"
     )))
 }

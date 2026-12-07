@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use tempfile::{Builder, NamedTempFile, TempPath};
@@ -121,38 +121,6 @@ impl ClosedRuntimeFile {
 impl RuntimeFile {
     pub fn path(&self) -> &Path {
         self.file.path()
-    }
-
-    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
-        self.file
-            .as_file_mut()
-            .set_len(0)
-            .and_then(|()| self.file.as_file_mut().seek(SeekFrom::Start(0)).map(|_| ()))
-            .and_then(|()| self.file.as_file_mut().write_all(bytes))
-            .and_then(|()| self.file.as_file_mut().sync_all())
-            .map_err(|error| {
-                GitveilError::io(
-                    "write runtime file",
-                    Some(self.file.path().to_path_buf()),
-                    &error,
-                )
-            })
-    }
-
-    pub(crate) fn read_public(&mut self) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.file
-            .as_file_mut()
-            .seek(SeekFrom::Start(0))
-            .and_then(|_| self.file.as_file_mut().read_to_end(&mut bytes))
-            .map_err(|error| {
-                GitveilError::io(
-                    "read runtime file",
-                    Some(self.file.path().to_path_buf()),
-                    &error,
-                )
-            })?;
-        Ok(bytes)
     }
 }
 

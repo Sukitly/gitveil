@@ -9,7 +9,10 @@ use gitveil::envelope::CiphertextEnvelope;
 use gitveil::recipient::AgeRecipient;
 use sha2::{Digest, Sha256};
 
-use support::{GitFixture, assert_success, command_output, contains, encrypted_leaf, sops_binary};
+use support::{
+    GitFixture, assert_success, command_output, contains, decrypt_with_identity_file,
+    encrypted_leaf,
+};
 
 const CANARY: &str = "gitveil-secret-standalone-canary";
 
@@ -22,17 +25,10 @@ fn write(fixture: &GitFixture, path: &str, body: &str) {
 }
 
 fn decrypt_with_identity(identity: &Path, ciphertext: &Path) -> Vec<u8> {
-    let mut command = Command::new(sops_binary());
-    command
-        .env("SOPS_AGE_KEY_FILE", identity)
-        .arg("--disable-version-check")
-        .arg("--decrypt")
-        .arg("--input-type")
-        .arg("yaml")
-        .arg("--output-type")
-        .arg("yaml")
-        .arg(ciphertext);
-    assert_success(command_output(&mut command), "decrypt with one identity").stdout
+    decrypt_with_identity_file(identity, ciphertext, SourceFormat::Dotenv)
+        .expect("decrypt with one identity")
+        .generate()
+        .expect("render decrypted plaintext")
 }
 
 fn baseline(fixture: &GitFixture, path: &str) -> Option<Vec<u8>> {

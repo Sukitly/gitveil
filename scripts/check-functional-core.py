@@ -31,17 +31,13 @@ PURE_FILES = [
     "src/open/plan.rs",
     "src/resolve/plan.rs",
     "src/verify/policy.rs",
-    "src/sops/classify.rs",
-    "src/age/classify.rs",
 ]
 FORBIDDEN = {
-    r"\bcrate::age\b": "age adapter",
+    r"\bcrate::crypto\b": "crypto adapter",
     r"\bcrate::git\b": "Git adapter",
-    r"\bcrate::sops\b": "SOPS adapter",
     r"\bcrate::runtime\b": "runtime adapter",
-    r"\bcrate::\s*\{[^}]*\bage\b": "age adapter",
+    r"\bcrate::\s*\{[^}]*\bcrypto\b": "crypto adapter",
     r"\bcrate::\s*\{[^}]*\bgit\b": "Git adapter",
-    r"\bcrate::\s*\{[^}]*\bsops\b": "SOPS adapter",
     r"\bcrate::\s*\{[^}]*\bruntime\b": "runtime adapter",
     r"\bstd::fs\b": "filesystem",
     r"\bstd::process\b": "process",
@@ -53,7 +49,6 @@ FORBIDDEN = {
     r"\brand::": "random source",
     r"\brustix\b": "platform syscall",
     r"\btempfile\b": "filesystem",
-    r"\binterprocess\b": "local IPC",
     r"\bwait_timeout\b": "process",
 }
 

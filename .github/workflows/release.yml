@@ -7,15 +7,10 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "LICENSE"
-      - "licenses/**"
-      - "scripts/_lib/age_keygen_artifacts.py"
       - "scripts/_lib/release_archive.py"
       - "scripts/_lib/release_installer.py"
-      - "scripts/_lib/sops_artifacts.py"
       - "scripts/assemble-release-assets.py"
       - "scripts/build-release-archive.py"
-      - "scripts/fetch-test-age-keygen.py"
-      - "scripts/fetch-test-sops.py"
       - "tests/package_contract.rs"
       - "tests/release_installer_contract.rs"
   push:
@@ -133,17 +128,6 @@ jobs:
           checksum: true
           fallback: none
 
-      - name: Fetch checksum-pinned test sidecars
-        run: |
-          sops_bin="$(./scripts/fetch-test-sops.py)"
-          age_keygen_bin="$(./scripts/fetch-test-age-keygen.py)"
-          age_keygen_archive="$(./scripts/fetch-test-age-keygen.py --print-archive)"
-          {
-            echo "SOPS_BIN=$sops_bin"
-            echo "AGE_KEYGEN_BIN=$age_keygen_bin"
-            echo "AGE_KEYGEN_ARCHIVE=$age_keygen_archive"
-          } >> "$GITHUB_ENV"
-
       - name: Run native host tests
         run: cargo nextest run --profile ci-host --all-features --locked --no-tests fail
 
@@ -158,9 +142,6 @@ jobs:
           ./scripts/build-release-archive.py \
             --skip-build \
             --binary target/release/gitveil \
-            --sops-bin "$SOPS_BIN" \
-            --age-keygen-bin "$AGE_KEYGEN_BIN" \
-            --age-keygen-archive "$AGE_KEYGEN_ARCHIVE" \
             --output-dir release-assets
           test -f "release-assets/$EXPECTED_ARCHIVE"
           test -f "release-assets/$EXPECTED_ARCHIVE.sha256"
@@ -177,8 +158,6 @@ jobs:
           mkdir release-smoke
           tar -xzf "$ARCHIVE" -C release-smoke
           "release-smoke/$ARCHIVE_ROOT/bin/gitveil" --version
-          "release-smoke/$ARCHIVE_ROOT/libexec/gitveil/sops" --disable-version-check --version
-          "release-smoke/$ARCHIVE_ROOT/libexec/gitveil/age-keygen" --version
 
       - name: Upload the native archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

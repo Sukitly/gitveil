@@ -5,6 +5,7 @@
 //! fails closed on any manifest/envelope recipient difference before
 //! decrypting; authorization changes only through `gitveil recipient`.
 
+use crate::envelope::CiphertextEnvelope;
 use crate::source::SourceDocument;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,13 +28,17 @@ pub(super) fn result_matches(desired: &SourceDocument, actual: &SourceDocument) 
     desired.semantic_eq(actual)
 }
 
-/// Detects plaintext input that is actually a gitveil/SOPS envelope, e.g.
-/// a ciphertext file copied over the plaintext path by mistake.
+/// Detects plaintext input that is actually a Gitveil ciphertext envelope,
+/// e.g. a ciphertext file copied over the plaintext path by mistake.
 pub(super) fn resembles_envelope(input: &[u8]) -> bool {
-    input.starts_with(b"gitveil_v")
+    CiphertextEnvelope::parse_any(input).is_ok()
         || input
-            .windows(b"\nsops:".len())
-            .any(|window| window == b"\nsops:")
+            .windows(b"\"xchacha20poly1305\"".len())
+            .any(|window| window == b"\"xchacha20poly1305\"")
+            && input
+                .windows(b"\"wrappedKey\"".len())
+                .any(|window| window == b"\"wrappedKey\"")
+        || input.starts_with(b"gitveil_v")
 }
 
 /// Detects Git conflict markers in a ciphertext file left behind by a merge.
@@ -49,8 +54,7 @@ pub(crate) fn ciphertext_has_conflict_markers(input: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::config::SourceFormat;
-    use crate::source::SourceDocument;
-    use crate::source::parse;
+    use crate::source::{SourceDocument, parse};
 
     use super::{
         SealAction, ciphertext_has_conflict_markers, plan_seal, resembles_envelope, result_matches,
@@ -84,17 +88,19 @@ mod tests {
 
     #[test]
     fn envelope_lookalikes_are_detected() {
+        assert!(resembles_envelope(
+            br#"{"version":2,"cipher":"xchacha20poly1305","recipients":[{"wrappedKey":"x"}]}"#
+        ));
         assert!(resembles_envelope(b"gitveil_v1_dotenv:\n  data: {}\n"));
-        assert!(resembles_envelope(b"anything\nsops:\n  mac: x\n"));
         assert!(!resembles_envelope(b"A=1\nB=2\n"));
     }
 
     #[test]
     fn ciphertext_conflict_markers_are_detected() {
         assert!(ciphertext_has_conflict_markers(
-            b"<<<<<<< HEAD\ngitveil_v1_dotenv: {}\n=======\nother\n>>>>>>> branch\n"
+            b"<<<<<<< HEAD\n{}\n=======\nother\n>>>>>>> branch\n"
         ));
-        assert!(!ciphertext_has_conflict_markers(b"gitveil_v1_dotenv: {}\n"));
+        assert!(!ciphertext_has_conflict_markers(b"{\"version\":2}\n"));
         assert!(!ciphertext_has_conflict_markers(&[0xff, 0xfe]));
     }
 }

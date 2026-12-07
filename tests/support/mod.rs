@@ -3,79 +3,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use bech32::{Bech32, Hrp};
-use gitveil::sops::SOPS_VERSION;
+use age::secrecy::ExposeSecret;
+use gitveil::config::SourceFormat;
+use gitveil::crypto;
+use gitveil::source::SourceDocument;
 use tempfile::TempDir;
 use wait_timeout::ChildExt;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The SOPS build that wrote ciphertext already living in user repositories.
-///
-/// Mirrors `COMPATIBILITY_BASELINE_VERSION` in `scripts/_lib/sops_artifacts.py`; the two
-/// are held in agreement by `baseline_binary_is_exactly_the_declared_baseline`, which
-/// executes the fetched binary rather than trusting either declaration.
-pub const SOPS_COMPATIBILITY_BASELINE: (u64, u64, u64) = (3, 13, 2);
-
-/// The checksum-pinned age-keygen build used by identity and packaging contracts.
-pub const AGE_KEYGEN_VERSION: &str = "1.3.1";
-
-fn test_tool_sops(version: (u64, u64, u64)) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/test-tools")
-        .join(format!("sops-{}.{}.{}", version.0, version.1, version.2))
-        .join("sops")
-}
-
-pub fn sops_binary() -> PathBuf {
-    if let Some(path) = std::env::var_os("SOPS_BIN") {
-        return PathBuf::from(path);
-    }
-    test_tool_sops(SOPS_VERSION)
-}
-
-/// Resolves the checksum-pinned age-keygen executable used by integration tests.
-pub fn age_keygen_binary() -> PathBuf {
-    if let Some(path) = std::env::var_os("AGE_KEYGEN_BIN") {
-        return PathBuf::from(path);
-    }
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/test-tools")
-        .join(format!("age-{AGE_KEYGEN_VERSION}"))
-        .join("age-keygen")
-}
-
-/// Resolves the checksum-pinned official archive containing the test age-keygen executable.
-///
-/// # Panics
-/// Panics if the configured test executable path has no parent directory.
-pub fn age_archive() -> PathBuf {
-    if let Some(path) = std::env::var_os("AGE_KEYGEN_ARCHIVE") {
-        return PathBuf::from(path);
-    }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    let filename = format!("age-v{AGE_KEYGEN_VERSION}-darwin-amd64.tar.gz");
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let filename = format!("age-v{AGE_KEYGEN_VERSION}-darwin-arm64.tar.gz");
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let filename = format!("age-v{AGE_KEYGEN_VERSION}-linux-amd64.tar.gz");
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let filename = format!("age-v{AGE_KEYGEN_VERSION}-linux-arm64.tar.gz");
-    age_keygen_binary()
-        .parent()
-        .expect("age-keygen test tool directory")
-        .join(filename)
-}
-
-/// Resolves the compatibility-baseline SOPS build used to author legacy ciphertext.
-pub fn sops_baseline_binary() -> PathBuf {
-    if let Some(path) = std::env::var_os("SOPS_BASELINE_BIN") {
-        return PathBuf::from(path);
-    }
-    test_tool_sops(SOPS_COMPATIBILITY_BASELINE)
-}
 
 /// Runs a test command.
 ///
@@ -130,15 +66,13 @@ impl Default for GitFixture {
 }
 
 impl GitFixture {
-    /// Creates an isolated repository and age identity.
+    /// Creates an isolated repository and post-quantum age identity.
     ///
     /// # Panics
     /// Panics when a required filesystem or Git test fixture operation fails.
     pub fn new() -> Self {
         let root = tempfile::tempdir().expect("temp repository");
         let home = tempfile::tempdir().expect("isolated home");
-        // Git may detach automatic maintenance from fixture setup commands. Disable it so
-        // repository snapshots observe only the command under test, not background fixture work.
         fs::write(
             home.path().join("gitconfig"),
             b"[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
@@ -161,7 +95,7 @@ impl GitFixture {
             "gitveil@example.invalid",
         ]));
         let credentials = tempfile::tempdir().expect("credential directory");
-        let identity = credentials.path().join("age-key.txt");
+        let identity = credentials.path().join("identity.txt");
         let recipient = generate_age_identity(&identity);
         let binary = assert_cmd::cargo::cargo_bin!("gitveil").to_path_buf();
         Self {
@@ -190,7 +124,7 @@ impl GitFixture {
         &self.recipient
     }
 
-    /// Adds another private identity to the fixture key file and returns its recipient.
+    /// Adds another private post-quantum identity to the fixture key file and returns its recipient.
     ///
     /// # Panics
     /// Panics when the fixture credential directory or identity cannot be read or written.
@@ -198,16 +132,13 @@ impl GitFixture {
         self.add_identity_with_path().0
     }
 
-    /// Adds another private identity and returns its recipient and standalone key-file path.
-    ///
-    /// The fixture command identity is extended with the new key, while the returned path
-    /// contains only the new identity so multi-recipient tests can prove independent access.
+    /// Adds another private post-quantum identity and returns its recipient and standalone key-file path.
     ///
     /// # Panics
     /// Panics when the fixture credential directory or identity cannot be read or written.
     pub fn add_identity_with_path(&self) -> (String, PathBuf) {
         let path = self.credentials.path().join(format!(
-            "age-key-{}.txt",
+            "identity-{}.txt",
             fs::read_dir(self.credentials.path())
                 .expect("read credentials")
                 .count()
@@ -223,29 +154,23 @@ impl GitFixture {
     }
 
     pub fn gitveil(&self) -> Command {
-        let mut command = self.command_with_identity(&self.binary);
-        command.env("SOPS_BIN", sops_binary());
-        command
+        self.command_with_identity(&self.binary)
     }
 
     pub fn command_with_identity(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = isolated_command(program, self.root(), self.home.path());
-        command.env("SOPS_AGE_KEY_FILE", &self.identity);
+        command.env("GITVEIL_IDENTITY_FILE", &self.identity);
         command
     }
 
     pub fn git(&self) -> Command {
         let mut command = isolated_command("git", self.root(), self.home.path());
-        command
-            .env("SOPS_BIN", sops_binary())
-            .env("SOPS_AGE_KEY_FILE", &self.identity);
+        command.env("GITVEIL_IDENTITY_FILE", &self.identity);
         command
     }
 
     pub fn command_without_identity(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
-        let mut command = isolated_command(program, self.root(), self.home.path());
-        command.env("SOPS_BIN", sops_binary());
-        command
+        isolated_command(program, self.root(), self.home.path())
     }
 
     pub fn run_gitveil(&self, args: &[&str]) -> Output {
@@ -282,9 +207,6 @@ impl GitFixture {
 
     /// Writes entries with optional explicit profiles and the fixture recipient.
     ///
-    /// `None` deliberately omits the field so compatibility tests exercise
-    /// the manifest-level `default` profile.
-    ///
     /// # Panics
     /// Panics when the manifest cannot be serialized or written.
     pub fn write_manifest_with_profiles(&self, entries: &[(&str, &str, Option<&str>)]) {
@@ -311,7 +233,7 @@ impl GitFixture {
             })
             .collect::<Vec<_>>();
         let manifest = serde_json::json!({
-            "version": 1,
+            "version": 2,
             "recipientPolicies": {
                 "team": { "age": recipients }
             },
@@ -393,22 +315,40 @@ pub fn assert_no_private_identity_output(output: &Output, identity: &[u8]) {
     }
 }
 
-/// Extracts the `ENC[...]` payload of one encrypted leaf from a SOPS YAML document.
+/// Extracts the `GV2[...]` token of one encrypted leaf (or `"layout"` / `"mac"`)
+/// from a Gitveil v2 JSON ciphertext envelope.
 ///
 /// # Panics
-/// Panics when the document is not UTF-8 or the key has no encrypted leaf.
+/// Panics when the document is not valid JSON or the requested key is missing.
 pub fn encrypted_leaf(document: &[u8], key: &str) -> String {
-    let text = std::str::from_utf8(document).expect("ciphertext UTF-8");
-    let pattern = regex::Regex::new(&format!(
-        r"(?m)^\s+{}: (ENC\[[^\n]+\])$",
-        regex::escape(key)
-    ))
-    .expect("regex");
-    pattern
-        .captures(text)
-        .and_then(|captures| captures.get(1))
-        .map(|value| value.as_str().to_owned())
+    let value: serde_json::Value = serde_json::from_slice(document).expect("ciphertext JSON");
+    if key == "layout" || key == "mac" {
+        return value[key].as_str().expect("top-level field").to_owned();
+    }
+    value["data"][key]
+        .as_str()
         .expect("encrypted leaf")
+        .to_owned()
+}
+
+/// Decrypts a Gitveil v2 ciphertext file using a standalone identity file.
+///
+/// # Panics
+/// Panics when the identity file cannot be read or decryption fails.
+pub fn decrypt_with_identity_file(
+    identity_path: &Path,
+    ciphertext_path: &Path,
+    format: SourceFormat,
+) -> Result<SourceDocument, gitveil::error::GitveilError> {
+    let raw = fs::read_to_string(identity_path).expect("read identity file");
+    let identities: Vec<age::pq::Identity> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.parse().expect("valid pq identity"))
+        .collect();
+    let ciphertext = fs::read(ciphertext_path).expect("read ciphertext");
+    crypto::decrypt(&ciphertext, format, &identities).map(|(doc, _, _)| doc)
 }
 
 /// Asserts that a test process succeeded.
@@ -424,28 +364,23 @@ pub fn assert_success(output: Output, operation: &str) -> Output {
     output
 }
 
-/// Writes a generated age identity and returns its recipient.
+/// Writes a generated post-quantum age identity and returns its recipient.
 ///
 /// # Panics
 /// Panics when the test identity cannot be generated or written.
 pub fn generate_age_identity(path: &Path) -> String {
-    let identity = StaticSecret::random();
-    let public = PublicKey::from(&identity);
-    let mut secret_bytes = identity.to_bytes();
-    let secret_hrp = Hrp::parse("age-secret-key-").expect("valid age secret HRP");
-    let mut encoded = bech32::encode::<Bech32>(secret_hrp, &secret_bytes)
-        .expect("valid age secret key")
-        .to_uppercase();
-    secret_bytes.zeroize();
-    fs::write(path, encoded.as_bytes()).expect("write age identity");
-    encoded.zeroize();
+    let identity = age::pq::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    let secret = identity.to_string();
+    let mut rendered = format!("# public key: {recipient}\n{}\n", secret.expose_secret());
+    fs::write(path, rendered.as_bytes()).expect("write age identity");
+    rendered.zeroize();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure age identity");
     }
-    let recipient_hrp = Hrp::parse("age").expect("valid age recipient HRP");
-    bech32::encode::<Bech32>(recipient_hrp, public.as_bytes()).expect("valid age recipient")
+    recipient
 }
 
 fn isolated_command(
@@ -460,7 +395,12 @@ fn isolated_command(
         .env("XDG_CONFIG_HOME", home.join("xdg"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"));
-    for variable in ["SOPS_AGE_KEY", "SOPS_AGE_KEY_FILE", "SOPS_AGE_KEY_CMD"] {
+    for variable in [
+        "GITVEIL_IDENTITY_FILE",
+        "SOPS_AGE_KEY",
+        "SOPS_AGE_KEY_FILE",
+        "SOPS_AGE_KEY_CMD",
+    ] {
         command.env_remove(variable);
     }
     command
