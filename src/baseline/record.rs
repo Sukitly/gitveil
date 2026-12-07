@@ -34,7 +34,6 @@ pub struct UnitView<'a> {
     pub(crate) node: &'a Node,
     entry: Option<&'a DotenvLayout>,
     layout: Option<&'a Layout>,
-    raw_scalars: BTreeMap<String, &'a str>,
 }
 
 impl fmt::Debug for UnitView<'_> {
@@ -44,7 +43,6 @@ impl fmt::Debug for UnitView<'_> {
             .field("node", &self.node)
             .field("entry", &self.entry)
             .field("layout", &self.layout)
-            .field("raw_scalar_count", &self.raw_scalars.len())
             .finish()
     }
 }
@@ -52,37 +50,20 @@ impl fmt::Debug for UnitView<'_> {
 /// Returns the view of one sync unit of a document, when present.
 pub fn unit_view<'a>(document: &'a SourceDocument, key: &str) -> Option<UnitView<'a>> {
     match document.root() {
-        Node::Mapping(values) => values.get(key).map(|node| {
-            let raw_scalars = document
-                .effective_raw_scalars()
-                .into_iter()
-                .filter(|(path, _)| path.top_level_unit() == key)
-                .map(|(path, raw)| (path.canonical_key(), raw))
-                .collect();
-            UnitView {
-                node,
-                entry: document
-                    .layout()
-                    .dotenv()
-                    .iter()
-                    .find(|entry| entry.key == key),
-                layout: None,
-                raw_scalars,
-            }
+        Node::Mapping(values) => values.get(key).map(|node| UnitView {
+            node,
+            entry: document
+                .layout()
+                .dotenv()
+                .iter()
+                .find(|entry| entry.key == key),
+            layout: None,
         }),
-        root if key == BaselineRecord::ROOT_UNIT => {
-            let raw_scalars = document
-                .effective_raw_scalars()
-                .into_iter()
-                .map(|(path, raw)| (path.canonical_key(), raw))
-                .collect();
-            Some(UnitView {
-                node: root,
-                entry: None,
-                layout: Some(document.layout()),
-                raw_scalars,
-            })
-        }
+        root if key == BaselineRecord::ROOT_UNIT => Some(UnitView {
+            node: root,
+            entry: None,
+            layout: Some(document.layout()),
+        }),
         _ => None,
     }
 }
@@ -102,19 +83,22 @@ fn units_of(document: &SourceDocument) -> Vec<(String, UnitView<'_>)> {
     }
 }
 
-/// The layout no key owns: line ending, trailing newline, and trailing file
-/// comments. For non-dotenv formats the whole layout is residual.
+/// The layout no key owns: line ending, trailing newline, and file-level
+/// header/trailing comments. For non-dotenv formats the whole layout is residual.
 pub(crate) fn residual_layout(document: &SourceDocument) -> Layout {
     let layout = document.layout();
     match layout.format_layout() {
         FormatLayout::Dotenv {
-            trailing_comments, ..
+            leading_comments,
+            trailing_comments,
+            ..
         } => {
             let mut residual = Layout::new_for_format(
                 document.format(),
                 layout.line_ending(),
                 layout.trailing_newline(),
             );
+            residual.set_leading_comments(leading_comments.clone());
             residual.set_trailing_comments(trailing_comments.clone());
             residual
         }
@@ -136,11 +120,6 @@ fn unit_bytes(view: &UnitView<'_>) -> Zeroizing<Vec<u8>> {
     bytes.push(0);
     if let Some(layout) = view.layout {
         bytes.extend(serde_json::to_vec(layout).expect("baseline layout serializes"));
-    }
-    bytes.push(0);
-    if !view.raw_scalars.is_empty() {
-        bytes
-            .extend(serde_json::to_vec(&view.raw_scalars).expect("baseline raw scalars serialize"));
     }
     bytes
 }
@@ -196,6 +175,17 @@ pub struct BaselineRecord {
     layout: String,
     cipher_units: BTreeMap<String, String>,
     cipher_layout: String,
+    /// Ciphertext envelope bytes recorded at the last synchronization point.
+    /// Public ciphertext (already tracked in Git) that lets `open`, `seal`, and
+    /// keyed `status` decrypt the exact three-way base document without ever
+    /// storing plaintext in `.git/gitveil/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    envelope: Option<String>,
+    /// SHA-256 hex of the unresolved `theirs` stage ciphertext written when
+    /// `gitveil resolve` left conflict markers in the plaintext. Cleared on
+    /// the next successful `seal`, `open`, or clean `resolve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_conflict: Option<String>,
 }
 
 /// Directionless difference sets against the recorded baseline.
@@ -253,7 +243,33 @@ impl BaselineRecord {
             ),
             cipher_units,
             cipher_layout: digest(CIPHER_LAYOUT_DOMAIN, &salt, b"", cipher.layout.as_bytes()),
+            envelope: None,
+            pending_conflict: None,
         }
+    }
+
+    pub fn capture_with_envelope(
+        document: &SourceDocument,
+        cipher: &CipherSummary,
+        salt: [u8; 32],
+        envelope_bytes: &[u8],
+    ) -> Self {
+        let mut record = Self::capture(document, cipher, salt);
+        record.envelope = std::str::from_utf8(envelope_bytes).ok().map(str::to_owned);
+        record
+    }
+
+    pub fn with_pending_conflict(mut self, theirs_sha256: String) -> Self {
+        self.pending_conflict = Some(theirs_sha256);
+        self
+    }
+
+    pub fn base_envelope(&self) -> Option<&[u8]> {
+        self.envelope.as_deref().map(str::as_bytes)
+    }
+
+    pub fn pending_conflict(&self) -> Option<&str> {
+        self.pending_conflict.as_deref()
     }
 
     /// Answers whether `view` matches the recorded digest for `key`.

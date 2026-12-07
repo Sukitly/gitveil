@@ -17,7 +17,6 @@ use crate::path::ManagedPath;
 
 mod record;
 
-pub(crate) use record::residual_layout;
 pub use record::{BaselineDiff, BaselineError, BaselineRecord, CipherSummary, UnitView, unit_view};
 
 pub(crate) struct BaselineStore {

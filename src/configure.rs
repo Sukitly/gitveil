@@ -107,9 +107,12 @@ pub(crate) fn initialize(
     let recipient_count = recipients.len();
     let recipient_policy = AgeRecipientPolicy::new(policy.clone(), recipients)
         .map_err(|error| GitveilError::configuration(error.to_string()))?;
+    let policy_to_approve = recipient_policy.clone();
     let manifest = Manifest::initial(recipient_policy);
     let bytes = serialize_manifest(&manifest)?;
     write_atomic(root, &manifest_path, &bytes, DEFAULT_MODE, false)?;
+    crate::trust::PolicyTrustStore::new(repository.runtime_path().to_path_buf())
+        .approve(&policy_to_approve)?;
     Ok(InitOutcome {
         policy,
         recipient_count,

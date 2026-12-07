@@ -269,6 +269,12 @@ fn authorize(
                 "gitveil recipient",
             )
         })?;
+    if !matches!(manifest_disposition, ManifestDisposition::Withheld)
+        && let Some(updated_policy) = candidate.recipient_policy(&policy_name)
+    {
+        crate::trust::PolicyTrustStore::new(repository.runtime_path().to_path_buf())
+            .approve(updated_policy)?;
+    }
 
     Ok(AuthorizationOutcome {
         policy: policy_name,
@@ -522,10 +528,11 @@ impl ConvergenceEngine<'_> {
         write_ciphertext_file(self.root, &cipher_path, &converged)?;
         let envelope = CiphertextEnvelope::parse(&converged, resolved.format())
             .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
-        let record = BaselineRecord::capture(
+        let record = BaselineRecord::capture_with_envelope(
             document,
             &CipherSummary::from_envelope(&envelope),
             BaselineStore::fresh_salt(),
+            &converged,
         );
         self.store.save(path, &record)?;
         Ok(outcome)

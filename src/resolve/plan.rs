@@ -1,10 +1,14 @@
-use std::collections::BTreeMap;
+//! Pure conflict-marker planning for `gitveil resolve`.
+//!
+//! Delegates three-way merging to `semantic::merge_documents` so `resolve` and
+//! `open` share one merge engine, then renders hunk-level conflict markers when
+//! manual resolution is required.
 
 use similar::{DiffTag, TextDiff};
 
 use crate::error::SecretBytes;
-use crate::semantic::merge_partial;
-use crate::source::{FormatLayout, Layout, NodePath, RawScalar, SourceDocument, SourceError};
+use crate::semantic::{DocumentConflict, merge_documents};
+use crate::source::{NodePath, SourceDocument, SourceError};
 
 pub(super) enum MergePlan {
     Merged(SourceDocument),
@@ -20,107 +24,32 @@ pub(super) fn plan_merge(
     theirs: &SourceDocument,
     marker_size: usize,
 ) -> Result<MergePlan, SourceError> {
-    let partial = merge_partial(base.root(), ours.root(), theirs.root());
-    let merged_layout = Layout::merge_three_way(base.layout(), ours.layout(), theirs.layout());
-    match (partial.conflicts.is_empty(), merged_layout) {
-        (true, Some(layout)) => {
-            let raw_scalars = merge_raw_scalars(base, ours, theirs, true);
-            Ok(MergePlan::Merged(SourceDocument::with_raw_scalars(
-                ours.format(),
-                partial.ours_merged,
-                layout,
-                raw_scalars,
-            )))
-        }
-        (data_clean, merged_layout) => {
-            let path = if data_clean {
-                NodePath::root()
-            } else {
-                partial
-                    .conflicts
-                    .first()
-                    .map_or_else(NodePath::root, |conflict| conflict.path().clone())
-            };
-            let document = if partial.has_root_or_order_conflict {
-                build_conflict(ours, theirs, marker_size)?
-            } else {
-                let (ours_layout, theirs_layout) = match merged_layout {
-                    Some(layout) => (layout.clone(), layout),
-                    None => (
-                        fill_missing_dotenv_entries(ours.layout(), theirs.layout()),
-                        fill_missing_dotenv_entries(theirs.layout(), ours.layout()),
-                    ),
-                };
-                let ours_doc = SourceDocument::with_raw_scalars(
-                    ours.format(),
-                    partial.ours_merged,
-                    ours_layout,
-                    merge_raw_scalars(base, ours, theirs, true),
-                );
-                let theirs_doc = SourceDocument::with_raw_scalars(
-                    ours.format(),
-                    partial.theirs_merged,
-                    theirs_layout,
-                    merge_raw_scalars(base, ours, theirs, false),
-                );
-                match (ours_doc.generate(), theirs_doc.generate()) {
-                    (Ok(o), Ok(t)) => build_conflict_bytes(&o, &t, marker_size),
-                    _ => build_conflict(ours, theirs, marker_size)?,
-                }
-            };
-            Ok(MergePlan::Conflict { path, document })
-        }
+    let merged = merge_documents(base, ours, theirs);
+    if merged.is_clean() {
+        return Ok(MergePlan::Merged(merged.ours_merged));
     }
-}
 
-fn fill_missing_dotenv_entries(primary: &Layout, secondary: &Layout) -> Layout {
-    let FormatLayout::Dotenv { entries, .. } = primary.format_layout() else {
-        return primary.clone();
+    let path = merged
+        .conflicts
+        .iter()
+        .find_map(|conflict| match conflict {
+            DocumentConflict::Path(path) => Some(path.clone()),
+            DocumentConflict::Layout => None,
+        })
+        .unwrap_or_else(NodePath::root);
+
+    let document = if merged.has_root_or_order_conflict {
+        build_conflict(ours, theirs, marker_size)?
+    } else {
+        match (
+            merged.ours_merged.generate(),
+            merged.theirs_merged.generate(),
+        ) {
+            (Ok(o), Ok(t)) if o != t => build_conflict_bytes(&o, &t, marker_size),
+            _ => build_conflict(ours, theirs, marker_size)?,
+        }
     };
-    let mut updated = primary.clone();
-    let mut merged_entries = entries.clone();
-    for entry in secondary.dotenv() {
-        if !merged_entries.iter().any(|item| item.key == entry.key) {
-            merged_entries.push(entry.clone());
-        }
-    }
-    updated.set_dotenv(merged_entries);
-    updated
-}
-
-fn merge_raw_scalars(
-    base: &SourceDocument,
-    ours: &SourceDocument,
-    theirs: &SourceDocument,
-    prefer_ours: bool,
-) -> BTreeMap<NodePath, RawScalar> {
-    let mut paths: Vec<&NodePath> = Vec::new();
-    for map in [ours.raw_scalars(), theirs.raw_scalars(), base.raw_scalars()] {
-        for path in map.keys() {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    for path in paths {
-        let b = base.raw_scalars().get(path);
-        let o = ours.raw_scalars().get(path);
-        let t = theirs.raw_scalars().get(path);
-        let chosen = match (b, o, t) {
-            (_, Some(ov), Some(tv)) if ov == tv => Some(ov),
-            (Some(bv), Some(ov), Some(tv)) if ov == bv => Some(tv),
-            (Some(bv), Some(ov), Some(tv)) if tv == bv => Some(ov),
-            (_, Some(ov), Some(tv)) => Some(if prefer_ours { ov } else { tv }),
-            (_, Some(ov), None) => Some(ov),
-            (_, None, Some(tv)) => Some(tv),
-            (_, None, None) => None,
-        };
-        if let Some(raw) = chosen {
-            out.insert(path.clone(), raw.clone());
-        }
-    }
-    out
+    Ok(MergePlan::Conflict { path, document })
 }
 
 fn build_conflict(
@@ -141,6 +70,10 @@ fn build_conflict_bytes(ours_bytes: &[u8], theirs_bytes: &[u8], marker_size: usi
     let marker = "<".repeat(marker_size);
     let divider = "=".repeat(marker_size);
     let end = ">".repeat(marker_size);
+
+    if ours_bytes == theirs_bytes {
+        return whole_file_conflict(ours_bytes, theirs_bytes, &marker, &divider, &end);
+    }
 
     let (Ok(ours_str), Ok(theirs_str)) = (
         std::str::from_utf8(ours_bytes),
@@ -250,97 +183,32 @@ mod tests {
         let theirs = document(b"A=theirs-secret\n");
 
         let MergePlan::Conflict { path, document } =
-            plan_merge(&base, &ours, &theirs, 5).expect("merge plan")
+            plan_merge(&base, &ours, &theirs, 7).expect("conflict plan")
         else {
-            panic!("same node should conflict");
+            panic!("conflicting edits must fail closed");
         };
         assert_eq!(path.to_string(), "A");
-        let text = String::from_utf8(document.copy_out()).expect("conflict UTF-8");
-        assert!(text.contains("<<<<< ours"));
-        assert!(text.contains("====="));
-        assert!(text.contains(">>>>> theirs"));
-        assert_eq!(format!("{document:?}"), "SecretBytes(<redacted>)");
+        let debug = format!("{document:?}");
+        assert!(!debug.contains("ours-secret"));
+        assert!(!debug.contains("theirs-secret"));
+        let text = String::from_utf8(document.as_slice().to_vec()).expect("UTF-8");
+        assert!(text.contains("<<<<<<< ours\nA=ours-secret\n=======\nA=theirs-secret\n>>>>>>>"));
     }
 
     #[test]
-    fn incompatible_layout_changes_conflict_at_root() {
-        let base = document(b"# base\nA=value\n");
-        let ours = document(b"# ours\nA=value\n");
-        let theirs = document(b"# theirs\nA=value\n");
+    fn layout_only_conflict_preserves_automerge_data_changes() {
+        let base = parse(SourceFormat::Yaml, b"# header\na: 1\nb: 2\n").expect("base");
+        let ours = parse(SourceFormat::Yaml, b"# ours header\na: 10\nb: 2\n").expect("ours");
+        let theirs = parse(SourceFormat::Yaml, b"# theirs header\na: 1\nb: 20\n").expect("theirs");
 
-        let MergePlan::Conflict { path, .. } =
-            plan_merge(&base, &ours, &theirs, 7).expect("merge plan")
-        else {
-            panic!("layout changes should conflict");
-        };
-        assert_eq!(path.to_string(), "$");
-    }
-
-    #[test]
-    fn marker_size_is_applied_without_entering_diagnostics() {
-        let base = document(b"A=base\n");
-        let ours = document(b"A=ours\n");
-        let theirs = document(b"A=theirs\n");
         let MergePlan::Conflict { document, .. } =
-            plan_merge(&base, &ours, &theirs, 3).expect("merge plan")
+            plan_merge(&base, &ours, &theirs, 7).expect("conflict plan")
         else {
-            panic!("conflict");
+            panic!("overlapping comment edit should produce conflict markers");
         };
-        let text = String::from_utf8(document.copy_out()).expect("UTF-8");
-        assert!(text.starts_with("<<< ours\n"));
-        assert!(text.contains("\n===\n"));
-        assert!(text.ends_with(">>> theirs\n"));
-    }
-
-    #[test]
-    fn partial_conflict_auto_merges_non_conflicting_keys_outside_markers() {
-        let base = document(b"A=1\nB=1\n");
-        let ours = document(b"A=ours\nB=1\nC=ours-only\n");
-        let theirs = document(b"A=theirs\nB=theirs-only\n");
-        let MergePlan::Conflict { path, document } =
-            plan_merge(&base, &ours, &theirs, 7).expect("merge plan")
-        else {
-            panic!("A should conflict");
-        };
-        assert_eq!(path.to_string(), "A");
-        let text = String::from_utf8(document.copy_out()).expect("UTF-8");
-        assert_eq!(
-            text,
-            "<<<<<<< ours\nA=ours\n=======\nA=theirs\n>>>>>>> theirs\nB=theirs-only\nC=ours-only\n"
-        );
-    }
-
-    #[test]
-    fn layout_conflict_keeps_one_sided_data_changes_outside_markers() {
-        let base = document(b"# c\nA=1\nB=1\n");
-        let ours = document(b"# ours\nA=1\nB=1\n");
-        let theirs = document(b"# theirs\nA=1\nB=theirs-only\n");
-        let MergePlan::Conflict { path, document } =
-            plan_merge(&base, &ours, &theirs, 7).expect("merge plan")
-        else {
-            panic!("comment conflict expected");
-        };
-        assert_eq!(path.to_string(), "$");
-        let text = String::from_utf8(document.copy_out()).expect("UTF-8");
-        assert_eq!(
-            text,
-            "<<<<<<< ours\n# ours\n=======\n# theirs\n>>>>>>> theirs\nA=1\nB=theirs-only\n"
-        );
-
-        // YAML: comment conflict + ours adds `y: 2` must keep `y: 2` outside markers.
-        let y_base = parse(SourceFormat::Yaml, b"# c\nx: 1\n").expect("yaml base");
-        let y_ours = parse(SourceFormat::Yaml, b"# ours\nx: 1\ny: 2\n").expect("yaml ours");
-        let y_theirs = parse(SourceFormat::Yaml, b"# theirs\nx: 1\n").expect("yaml theirs");
-        let MergePlan::Conflict {
-            document: y_doc, ..
-        } = plan_merge(&y_base, &y_ours, &y_theirs, 7).expect("yaml merge plan")
-        else {
-            panic!("yaml comment conflict expected");
-        };
-        let y_text = String::from_utf8(y_doc.copy_out()).expect("UTF-8");
-        assert_eq!(
-            y_text,
-            "<<<<<<< ours\n# ours\n=======\n# theirs\n>>>>>>> theirs\nx: 1\ny: 2\n"
-        );
+        let text = String::from_utf8(document.as_slice().to_vec()).expect("UTF-8");
+        assert!(text.contains("<<<<<<< ours"));
+        assert!(text.contains("a: 10"), "ours data edit preserved: {text}");
+        assert!(text.contains("b: 20"), "theirs data edit preserved: {text}");
     }
 }

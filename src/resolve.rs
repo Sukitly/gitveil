@@ -1,7 +1,6 @@
 //! `gitveil resolve`: three-way semantic merge of conflicted ciphertext
 //! files using Git index stages 1 (base), 2 (ours), and 3 (theirs).
 
-use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
 use crate::crypto;
 use crate::envelope::CiphertextEnvelope;
 use crate::error::{ErrorCategory, GitveilError, Result};
@@ -28,9 +27,9 @@ pub(crate) enum ResolveOutcome {
         data_key_rotated: bool,
         recipient_drift: bool,
     },
-    /// Same-key conflicts remain: the plaintext holds a conflict document to
-    /// edit, the working ciphertext was normalized to the local (ours) side,
-    /// and `gitveil seal` finishes the resolution.
+    /// Same-key or layout conflicts remain: the plaintext holds a conflict
+    /// document to edit, the working ciphertext was normalized to the local
+    /// (ours) side, and `gitveil seal` finishes the resolution.
     ConflictWritten(NodePath),
 }
 
@@ -44,7 +43,6 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
     let entries = workspace.entries(paths, None)?;
     let _lock = workspace.lock()?;
     let identities = workspace.identities()?;
-    let store = workspace.baseline_store();
     let mut reports = Vec::new();
     for entry in entries {
         let cipher_path = entry.ciphertext_path();
@@ -59,7 +57,6 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
             result: resolve_entry(
                 workspace,
                 &identities,
-                store.as_ref(),
                 &entry,
                 base.as_deref(),
                 &ours,
@@ -79,7 +76,6 @@ pub(crate) fn resolve(workspace: &Workspace, paths: &[String]) -> Result<Vec<Res
 fn resolve_entry(
     workspace: &Workspace,
     identities: &[age::pq::Identity],
-    store: Option<&BaselineStore>,
     entry: &ResolvedManifestEntry<'_>,
     base: Option<&[u8]>,
     ours: &[u8],
@@ -87,13 +83,18 @@ fn resolve_entry(
 ) -> Result<ResolveOutcome> {
     let path = entry.path();
     let cipher_path = entry.ciphertext_path();
+    workspace.ensure_plaintext_protected(path)?;
+
     let base_document = match base {
         Some(bytes) => decrypt_stage(identities, bytes, entry, "base")?,
         None => empty_document(entry),
     };
-    let ours_document = decrypt_stage(identities, ours, entry, "ours")?;
-    ensure_no_unsealed_local_edits(workspace, store, entry, &ours_document)?;
+    let ours_envelope = CiphertextEnvelope::parse(ours, entry.format())
+        .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
+    let ours_document = crypto::decrypt_source(identities, ours, entry.format())?;
+    ensure_no_unsealed_local_edits(workspace, entry, &ours_document)?;
     let theirs_document = decrypt_stage(identities, theirs, entry, "theirs")?;
+
     match plan_merge(
         &base_document,
         &ours_document,
@@ -103,14 +104,19 @@ fn resolve_entry(
     .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?
     {
         MergePlan::Merged(merged) => {
-            // Resolve is a data command: it never extends access. The merged
-            // content (which includes theirs-side values) is encrypted to the
-            // intersection of the ours-side envelope set and the policy, so a
-            // policy-removed recipient never gains the merged values, and no
-            // recipient outside the ours envelope is granted anything.
-            // Pending additions stay for `gitveil recipient add`.
-            let ours_envelope = CiphertextEnvelope::parse(ours, entry.format())
-                .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
+            // Render and re-parse BEFORE encrypting so the ciphertext layout
+            // matches the exact rendered plaintext written to disk.
+            let (plaintext, canonical) = merged.render_verified().map_err(|error| {
+                GitveilError::new(
+                    ErrorCategory::Integrity,
+                    format!("merged plaintext failed round-trip verification at {path}: {error}"),
+                )
+            })?;
+
+            // Resolve is a data command: it never extends access. Encrypt the
+            // merged result to the intersection of the ours-side envelope set
+            // and the policy so a policy-removed recipient never receives the
+            // merged values and no recipient outside ours gains access.
             let policy_recipients = entry.recipient_policy().recipients();
             let target = ours_envelope
                 .age_recipients()
@@ -137,36 +143,23 @@ fn resolve_entry(
                         format!("narrowed recipient set is invalid at {path}: {error}"),
                     )
                 })?;
-                crypto::encrypt_new(&merged, &narrowed)?
+                crypto::encrypt_new(&canonical, &narrowed)?
             } else {
-                crypto::edit_existing(ours, &merged, identities)?
+                crypto::edit_existing(ours, &canonical, identities)?
             };
             let envelope = CiphertextEnvelope::parse(&ciphertext, entry.format())
                 .map_err(|error| GitveilError::ciphertext(path, &error.to_string()))?;
             verify_recipients_exact(&envelope, &target, path)?;
             let verified = crypto::decrypt_source(identities, &ciphertext, entry.format())?;
-            if !verified.semantic_eq(&merged) {
+            if !verified.semantic_eq(&canonical) {
                 return Err(GitveilError::new(
                     ErrorCategory::Integrity,
                     format!("merge result failed semantic verification at {path}"),
                 ));
             }
-            let (plaintext, _) = verified.render_verified().map_err(|error| {
-                GitveilError::new(
-                    ErrorCategory::Integrity,
-                    format!("merged plaintext failed round-trip verification at {path}: {error}"),
-                )
-            })?;
             workspace.write_ciphertext(&cipher_path, &ciphertext)?;
             workspace.write_plaintext(path, &plaintext)?;
-            if let Some(store) = store {
-                let record = BaselineRecord::capture(
-                    &merged,
-                    &CipherSummary::from_envelope(&envelope),
-                    BaselineStore::fresh_salt(),
-                );
-                store.save(path, &record)?;
-            }
+            workspace.record_baseline(path, &canonical, &envelope, &ciphertext)?;
             let recipient_drift = !entry
                 .recipient_policy()
                 .diff(envelope.age_recipients())
@@ -182,6 +175,13 @@ fn resolve_entry(
         } => {
             workspace.write_ciphertext(&cipher_path, ours)?;
             workspace.write_plaintext(path, document.as_slice())?;
+            workspace.record_conflict_baseline(
+                path,
+                &ours_document,
+                &ours_envelope,
+                ours,
+                theirs,
+            )?;
             Ok(ResolveOutcome::ConflictWritten(node))
         }
     }
@@ -189,7 +189,6 @@ fn resolve_entry(
 
 fn ensure_no_unsealed_local_edits(
     workspace: &Workspace,
-    store: Option<&BaselineStore>,
     entry: &ResolvedManifestEntry<'_>,
     ours: &SourceDocument,
 ) -> Result<()> {
@@ -215,7 +214,9 @@ fn ensure_no_unsealed_local_edits(
     if local.semantic_eq(ours) {
         return Ok(());
     }
-    if let Some(baseline) = store.and_then(|store| store.load(path))
+    if let Some(baseline) = workspace
+        .baseline_store()
+        .and_then(|store| store.load(path))
         && baseline.diff_plain(&local).is_empty()
     {
         return Ok(());

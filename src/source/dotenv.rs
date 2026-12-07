@@ -47,7 +47,7 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
 
         let (value, quote, consumed, inline_comment) = parse_value(raw_value, &lines[index..])?;
         index += consumed;
-        values.insert(key.to_owned(), Node::Scalar(Scalar::String(value)));
+        values.insert(key.to_owned(), Node::scalar_value(Scalar::String(value)));
         layouts.push(DotenvLayout {
             key: key.to_owned(),
             exported,
@@ -57,7 +57,21 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
         });
     }
 
+    // Comments separated from the first key by a blank line are independent
+    // file-level headers; comments directly above the first key with no blank
+    // line remain attached to that key.
+    let mut leading_comments = Vec::new();
+    if let Some(first) = layouts.first_mut()
+        && let Some(last_blank) = first
+            .leading
+            .iter()
+            .rposition(|line| line.trim().is_empty())
+    {
+        leading_comments = first.leading.drain(..=last_blank).collect();
+    }
+
     let mut layout = Layout::new_for_format(SourceFormat::Dotenv, line_ending, trailing_newline);
+    layout.set_leading_comments(leading_comments);
     layout.set_dotenv(layouts);
     layout.set_trailing_comments(pending);
     Ok(SourceDocument::new(
@@ -72,6 +86,10 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
         return Err(generate_error("dotenv root must be a mapping"));
     };
     let mut output = String::new();
+    for line in document.layout().leading_comments() {
+        output.push_str(line);
+        output.push('\n');
+    }
     for (key, node) in values {
         let Some(Scalar::String(value)) = node.scalar() else {
             return Err(generate_error("dotenv values must be strings"));

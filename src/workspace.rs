@@ -10,15 +10,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::baseline::BaselineStore;
+use sha2::{Digest, Sha256};
+
+use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
 use crate::confine;
+use crate::crypto;
+use crate::envelope::CiphertextEnvelope;
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::git::Repository;
 use crate::identity;
 use crate::manifest::{MANIFEST_FILE_NAME, Manifest, ManifestEntry, ResolvedManifestEntry};
 use crate::path::ManagedPath;
 use crate::profile::ProfileName;
+use crate::recipient::AgeRecipientPolicy;
 use crate::runtime::{OperationLock, PrivateRuntime, acquire_lock};
+use crate::source::SourceDocument;
+use crate::sync::IndexConflictState;
+use crate::trust::PolicyTrustStore;
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -185,6 +193,140 @@ impl Workspace {
             .map(|repository| BaselineStore::new(repository.runtime_path().join("state")))
     }
 
+    /// Local policy trust store; `None` outside a Git repository.
+    pub(crate) fn policy_trust(&self) -> Option<PolicyTrustStore> {
+        self.repository
+            .as_ref()
+            .map(|repository| PolicyTrustStore::new(repository.runtime_path().to_path_buf()))
+    }
+
+    /// Approves `policy`'s exact recipient set in `.git/gitveil/trust.json`.
+    pub(crate) fn approve_policy(&self, policy: &AgeRecipientPolicy) -> Result<()> {
+        if let Some(store) = self.policy_trust() {
+            store.approve(policy)?;
+        }
+        Ok(())
+    }
+
+    /// Ensures `policy`'s exact recipient set has been locally approved before
+    /// first-time encryption inside a Git repository.
+    pub(crate) fn ensure_policy_trusted(&self, policy: &AgeRecipientPolicy) -> Result<()> {
+        let Some(store) = self.policy_trust() else {
+            return Ok(());
+        };
+        if store.is_approved(policy)? {
+            return Ok(());
+        }
+        Err(GitveilError::configuration(format!(
+            "recipient policy '{}' is not locally trusted; inspect its recipients in \
+             {MANIFEST_FILE_NAME} and run `gitveil policy trust {}` before first seal",
+            policy.name(),
+            policy.name()
+        )))
+    }
+
+    /// Ensures `path` is neither tracked in the Git index nor unignored by
+    /// `.gitignore` inside a Git repository. Centralized guard for every
+    /// command that reads or materializes plaintext secrets.
+    pub(crate) fn ensure_plaintext_protected(&self, path: &ManagedPath) -> Result<()> {
+        let Some(repository) = &self.repository else {
+            return Ok(());
+        };
+        let slice = std::slice::from_ref(path);
+        if repository.tracked_paths(slice)?.contains(path) {
+            return Err(GitveilError::configuration(format!(
+                "{path} is tracked in Git; run `git rm --cached {path}` and ignore it in .gitignore first"
+            )));
+        }
+        let matches = repository.ignore_matches(slice)?;
+        if !matches
+            .get(path)
+            .is_some_and(crate::git::IgnoreMatch::is_ignored)
+        {
+            return Err(GitveilError::configuration(format!(
+                "{path} is not ignored by Git; add it to .gitignore before running gitveil"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns the unmerged index stage hashes for `cipher_path` if Git
+    /// currently marks it conflicted in the index.
+    pub(crate) fn index_conflict_state(
+        &self,
+        cipher_path: &ManagedPath,
+    ) -> Result<Option<IndexConflictState>> {
+        let Some(repository) = &self.repository else {
+            return Ok(None);
+        };
+        if !repository
+            .unmerged_paths(std::slice::from_ref(cipher_path))?
+            .contains(cipher_path)
+        {
+            return Ok(None);
+        }
+        let ours_sha256 = repository
+            .index_blob(cipher_path, 2)?
+            .map(|bytes| sha256_hex(&bytes));
+        let theirs_sha256 = repository
+            .index_blob(cipher_path, 3)?
+            .map(|bytes| sha256_hex(&bytes));
+        Ok(Some(IndexConflictState {
+            ours_sha256,
+            theirs_sha256,
+        }))
+    }
+
+    /// Records a synchronized baseline (including the public ciphertext
+    /// envelope so future `open`/`seal`/`status` can decrypt the exact base).
+    pub(crate) fn record_baseline(
+        &self,
+        path: &ManagedPath,
+        document: &SourceDocument,
+        envelope: &CiphertextEnvelope,
+        envelope_bytes: &[u8],
+    ) -> Result<()> {
+        let Some(store) = self.baseline_store() else {
+            return Ok(());
+        };
+        let salt = BaselineStore::fresh_salt();
+        let summary = CipherSummary::from_envelope(envelope);
+        let record =
+            BaselineRecord::capture_with_envelope(document, &summary, salt, envelope_bytes);
+        store.save(path, &record)
+    }
+
+    /// Records a baseline for a `resolve` conflict that left conflict markers
+    /// in the plaintext while keeping `ours` in the working ciphertext.
+    pub(crate) fn record_conflict_baseline(
+        &self,
+        path: &ManagedPath,
+        ours_doc: &SourceDocument,
+        ours_envelope: &CiphertextEnvelope,
+        ours_bytes: &[u8],
+        theirs_bytes: &[u8],
+    ) -> Result<()> {
+        let Some(store) = self.baseline_store() else {
+            return Ok(());
+        };
+        let salt = BaselineStore::fresh_salt();
+        let summary = CipherSummary::from_envelope(ours_envelope);
+        let record = BaselineRecord::capture_with_envelope(ours_doc, &summary, salt, ours_bytes)
+            .with_pending_conflict(sha256_hex(theirs_bytes));
+        store.save(path, &record)
+    }
+
+    /// Decrypts the recorded baseline envelope into its `SourceDocument`, if
+    /// present and decryptable with `identities`.
+    pub(crate) fn decrypt_baseline_doc(
+        baseline: &BaselineRecord,
+        format: crate::config::SourceFormat,
+        identities: &[age::pq::Identity],
+    ) -> Option<SourceDocument> {
+        let bytes = baseline.base_envelope()?;
+        crypto::decrypt_source(identities, bytes, format).ok()
+    }
+
     /// Loads post-quantum identities from the configured identity file.
     pub(crate) fn identities(&self) -> Result<Vec<age::pq::Identity>> {
         identity::load_identities(&self.current, None)
@@ -193,6 +335,10 @@ impl Workspace {
     pub(crate) fn lock(&self) -> Result<OperationLock> {
         acquire_lock(&self.runtime, LOCK_TIMEOUT)
     }
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Single source of the ciphertext write policy (mode `0644`, confinement,

@@ -244,12 +244,50 @@ impl GitFixture {
             serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
         )
         .expect("write manifest");
+        if self.root().join(".git").is_dir() {
+            // Mirror `gitveil init` + `gitveil add`: ignore managed plaintext
+            // paths and record local approval for the `team` policy.
+            let gitignore_path = self.root().join(".gitignore");
+            let mut lines: Vec<String> = fs::read_to_string(&gitignore_path)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            for (path, _, _) in entries {
+                let rule = format!("/{path}");
+                if !lines.iter().any(|existing| existing == &rule) {
+                    lines.push(rule);
+                }
+            }
+            if !lines.is_empty() {
+                let mut body = lines.join("\n");
+                body.push('\n');
+                fs::write(&gitignore_path, body).expect("write .gitignore");
+            }
+
+            let mut sorted: Vec<String> = recipients.iter().map(|r| (*r).to_owned()).collect();
+            sorted.sort();
+            let runtime = self.root().join(".git").join("gitveil");
+            fs::create_dir_all(&runtime).expect("create runtime dir");
+            let trust = serde_json::json!({
+                "version": 1,
+                "policies": { "team": sorted }
+            });
+            fs::write(
+                runtime.join("trust.json"),
+                serde_json::to_vec_pretty(&trust).expect("serialize trust"),
+            )
+            .expect("write trust.json");
+        }
     }
 
     /// Writes the default manifest and commits the workspace configuration.
     pub fn initialize(&self) {
         self.write_manifest(&[("secret.env", "dotenv")]);
-        assert_success(self.run_git(&["add", ".gitveilrc.json"]), "git add config");
+        assert_success(
+            self.run_git(&["add", ".gitveilrc.json", ".gitignore"]),
+            "git add config",
+        );
         assert_success(
             self.run_git(&["commit", "-qm", "initialize gitveil"]),
             "git commit config",

@@ -1,4 +1,5 @@
-//! `gitveil status`: keyless, direction-aware data and recipient drift per managed pair.
+//! `gitveil status`: keyless, direction-aware data and recipient drift per
+//! managed pair, driven by the unified `sync::classify_pair` state machine.
 
 use std::fmt;
 
@@ -9,7 +10,8 @@ use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::recipient::RecipientSetDiff;
 use crate::source::{SourceDocument, SourceError, parse};
-use crate::workspace::Workspace;
+use crate::sync::{CiphertextState, PairSnapshot, PairSyncState, PlaintextState, classify_pair};
+use crate::workspace::{Workspace, sha256_hex};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PairDataStatus {
@@ -132,8 +134,6 @@ impl fmt::Display for PairStatus {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.data)?;
         if let RecipientStatus::Drift { policy, diff } = &self.recipients {
-            // Data commands fail closed on drift; only the authorization
-            // commands converge it, and a removal rotates the data key.
             let action = if diff.removed > 0 && diff.added > 0 {
                 "run gitveil recipient add and gitveil recipient remove (removal rotates the file data key)"
             } else if diff.removed > 0 {
@@ -191,127 +191,194 @@ pub(crate) fn status(
         .map(|repository| repository.unmerged_paths(&cipher_paths))
         .transpose()?
         .unwrap_or_default();
-    let store = workspace.baseline_store();
     Ok(entries
         .into_iter()
         .map(|entry| StatusReport {
             path: entry.path().clone(),
-            result: status_entry(workspace, store.as_ref(), &unmerged, &entry),
+            result: status_entry(workspace, &unmerged, &entry),
         })
         .collect())
 }
 
+enum CipherObservation {
+    Missing,
+    ConflictMarkers,
+    Valid {
+        summary: CipherSummary,
+        bytes_sha256: String,
+    },
+}
+
+enum PlainObservation {
+    Missing,
+    ConflictMarkers,
+    Parsed(SourceDocument),
+}
+
 fn status_entry(
     workspace: &Workspace,
-    store: Option<&crate::baseline::BaselineStore>,
     unmerged: &std::collections::HashSet<ManagedPath>,
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<PairStatus> {
+    let path = entry.path();
     let cipher_path = entry.ciphertext_path();
-    let plaintext = workspace.read(entry.path())?;
+    let plaintext = workspace.read(path)?;
     let ciphertext = workspace.read(&cipher_path)?;
-    let (plaintext, ciphertext) = match (plaintext, ciphertext) {
-        (None, None) => return Ok(not_applicable(PairDataStatus::Missing)),
-        (Some(_), None) => return Ok(not_applicable(PairDataStatus::CiphertextMissing)),
-        (plaintext, Some(ciphertext)) => (plaintext, ciphertext),
-    };
-    if ciphertext_has_conflict_markers(&ciphertext) {
-        return Ok(not_applicable(PairDataStatus::Conflicted));
-    }
-    let index_conflicted = unmerged.contains(&cipher_path);
-    let envelope = match CiphertextEnvelope::parse(&ciphertext, entry.format()) {
-        Ok(envelope) => envelope,
-        Err(error) => {
-            if index_conflicted {
-                return Ok(not_applicable(PairDataStatus::Conflicted));
-            }
-            return Ok(not_applicable(PairDataStatus::Corrupt(format!(
-                "{cipher_path}: {error}"
-            ))));
-        }
-    };
-    let recipients = {
-        let diff = entry.recipient_policy().diff(envelope.age_recipients());
-        if diff.is_empty() {
-            RecipientStatus::Aligned
-        } else {
-            RecipientStatus::Drift {
-                policy: entry.recipient_policy().name().as_str().to_owned(),
-                diff,
-            }
-        }
-    };
-    let Some(plaintext) = plaintext else {
-        if index_conflicted {
-            return Ok(PairStatus::new(PairDataStatus::Conflicted, recipients));
-        }
-        return Ok(PairStatus::new(
-            PairDataStatus::PlaintextMissing,
-            recipients,
-        ));
-    };
-    let local = match parse(entry.format(), &plaintext) {
-        Ok(document) => document,
-        Err(SourceError::ConflictMarkers { .. }) => {
-            return Ok(PairStatus::new(
-                PairDataStatus::PlaintextConflicted(entry.path().clone()),
-                recipients,
-            ));
-        }
-        Err(error) => {
-            if index_conflicted {
-                return Ok(PairStatus::new(PairDataStatus::Conflicted, recipients));
-            }
-            return Ok(PairStatus::new(
-                PairDataStatus::Corrupt(format!("{}: {error}", entry.path())),
-                recipients,
-            ));
-        }
-    };
-    let summary = CipherSummary::from_envelope(&envelope);
-    let data = if let Some(baseline) = store.and_then(|store| store.load(entry.path())) {
-        baseline_status(&baseline, &local, &summary)
+    let index_conflict = if unmerged.contains(&cipher_path) {
+        workspace.index_conflict_state(&cipher_path)?
     } else {
-        keyless_status(&local, &summary)
+        None
     };
-    if index_conflicted {
-        let resolved_in_worktree = data == PairDataStatus::Clean
-            && workspace
-                .repository()
-                .and_then(|repo| repo.index_blob(&cipher_path, 2).ok().flatten())
-                .is_some_and(|ours| ours != ciphertext);
-        return Ok(PairStatus::new(
-            if resolved_in_worktree {
-                PairDataStatus::ResolvedPendingAdd(cipher_path)
-            } else {
-                PairDataStatus::Conflicted
-            },
-            recipients,
-        ));
-    }
+
+    let (cipher_obs, recipients) = match ciphertext.as_deref() {
+        None => (CipherObservation::Missing, RecipientStatus::NotApplicable),
+        Some(bytes) if ciphertext_has_conflict_markers(bytes) => (
+            CipherObservation::ConflictMarkers,
+            RecipientStatus::NotApplicable,
+        ),
+        Some(bytes) => match CiphertextEnvelope::parse(bytes, entry.format()) {
+            Ok(envelope) => {
+                let diff = entry.recipient_policy().diff(envelope.age_recipients());
+                let recipients = if diff.is_empty() {
+                    RecipientStatus::Aligned
+                } else {
+                    RecipientStatus::Drift {
+                        policy: entry.recipient_policy().name().as_str().to_owned(),
+                        diff,
+                    }
+                };
+                (
+                    CipherObservation::Valid {
+                        summary: CipherSummary::from_envelope(&envelope),
+                        bytes_sha256: sha256_hex(bytes),
+                    },
+                    recipients,
+                )
+            }
+            Err(error) => {
+                if index_conflict.is_some() {
+                    return Ok(not_applicable(PairDataStatus::Conflicted));
+                }
+                return Ok(not_applicable(PairDataStatus::Corrupt(format!(
+                    "{cipher_path}: {error}"
+                ))));
+            }
+        },
+    };
+
+    let plain_obs = match plaintext.as_deref() {
+        None => PlainObservation::Missing,
+        Some(_) if matches!(cipher_obs, CipherObservation::Missing) => {
+            return Ok(not_applicable(PairDataStatus::CiphertextMissing));
+        }
+        Some(bytes) => match parse(entry.format(), bytes) {
+            Ok(document) => PlainObservation::Parsed(document),
+            Err(SourceError::ConflictMarkers { .. }) => PlainObservation::ConflictMarkers,
+            Err(error) => {
+                if index_conflict.is_some()
+                    || matches!(cipher_obs, CipherObservation::ConflictMarkers)
+                {
+                    return Ok(PairStatus::new(PairDataStatus::Conflicted, recipients));
+                }
+                return Ok(PairStatus::new(
+                    PairDataStatus::Corrupt(format!("{path}: {error}")),
+                    recipients,
+                ));
+            }
+        },
+    };
+
+    let baseline = workspace
+        .baseline_store()
+        .and_then(|store| store.load(path));
+    let data = render_sync_state(
+        path,
+        cipher_path,
+        &plain_obs,
+        &cipher_obs,
+        index_conflict.as_ref(),
+        baseline.as_ref(),
+    );
     Ok(PairStatus::new(data, recipients))
+}
+
+fn render_sync_state(
+    path: &ManagedPath,
+    cipher_path: ManagedPath,
+    plain_obs: &PlainObservation,
+    cipher_obs: &CipherObservation,
+    index_conflict: Option<&crate::sync::IndexConflictState>,
+    baseline: Option<&BaselineRecord>,
+) -> PairDataStatus {
+    let plaintext_state = match plain_obs {
+        PlainObservation::Missing => PlaintextState::Missing,
+        PlainObservation::ConflictMarkers => PlaintextState::ConflictMarkers,
+        PlainObservation::Parsed(doc) => PlaintextState::Parsed(doc),
+    };
+    let ciphertext_state = match cipher_obs {
+        CipherObservation::Missing => CiphertextState::Missing,
+        CipherObservation::ConflictMarkers => CiphertextState::ConflictMarkers,
+        CipherObservation::Valid {
+            summary,
+            bytes_sha256,
+        } => CiphertextState::Valid {
+            summary,
+            bytes_sha256,
+        },
+    };
+    let state = classify_pair(&PairSnapshot {
+        plaintext: plaintext_state,
+        ciphertext: ciphertext_state,
+        index_conflict,
+        baseline,
+        decrypted_remote: None,
+        decrypted_base: None,
+    });
+    let local_opt = match plain_obs {
+        PlainObservation::Parsed(doc) => Some(doc),
+        _ => None,
+    };
+    let summary_opt = match cipher_obs {
+        CipherObservation::Valid { summary, .. } => Some(summary),
+        _ => None,
+    };
+
+    match state {
+        PairSyncState::Clean => PairDataStatus::Clean,
+        PairSyncState::LocalEdits => PairDataStatus::LocalEdits(
+            baseline
+                .zip(local_opt)
+                .map_or_default(|(record, local)| record.diff_plain(local)),
+        ),
+        PairSyncState::RemoteUpdates => PairDataStatus::Behind(
+            baseline
+                .zip(summary_opt)
+                .map_or_default(|(record, summary)| record.diff_cipher(summary)),
+        ),
+        PairSyncState::Diverged => {
+            let local = baseline
+                .zip(local_opt)
+                .map_or_default(|(record, local)| record.diff_plain(local));
+            let remote = baseline
+                .zip(summary_opt)
+                .map_or_default(|(record, summary)| record.diff_cipher(summary));
+            PairDataStatus::Diverged { local, remote }
+        }
+        PairSyncState::CiphertextConflicted => PairDataStatus::Conflicted,
+        PairSyncState::PlaintextConflicted => PairDataStatus::PlaintextConflicted(path.clone()),
+        PairSyncState::ResolvedPendingAdd => PairDataStatus::ResolvedPendingAdd(cipher_path),
+        PairSyncState::NoBaseline => match (local_opt, summary_opt) {
+            (Some(local), Some(summary)) => keyless_status(local, summary),
+            _ => PairDataStatus::Unknown,
+        },
+        PairSyncState::BothMissing => PairDataStatus::Missing,
+        PairSyncState::PlaintextOnly => PairDataStatus::CiphertextMissing,
+        PairSyncState::CiphertextOnly => PairDataStatus::PlaintextMissing,
+    }
 }
 
 const fn not_applicable(data: PairDataStatus) -> PairStatus {
     PairStatus::new(data, RecipientStatus::NotApplicable)
-}
-
-fn baseline_status(
-    baseline: &BaselineRecord,
-    local: &SourceDocument,
-    summary: &CipherSummary,
-) -> PairDataStatus {
-    let local_diff = baseline.diff_plain(local);
-    let remote_diff = baseline.diff_cipher(summary);
-    match (local_diff.is_empty(), remote_diff.is_empty()) {
-        (true, true) => PairDataStatus::Clean,
-        (false, true) => PairDataStatus::LocalEdits(local_diff),
-        (true, false) => PairDataStatus::Behind(remote_diff),
-        (false, false) => PairDataStatus::Diverged {
-            local: local_diff,
-            remote: remote_diff,
-        },
-    }
 }
 
 /// Without a baseline and without a key, only the key sets are comparable.

@@ -169,15 +169,7 @@ impl Manifest {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, ManifestError> {
-        let value: serde_json::Value = serde_json::from_slice(bytes)
-            .map_err(|error| ManifestError::Json(error.to_string()))?;
-        if value
-            .as_object()
-            .is_some_and(|object| object.contains_key("files") && !object.contains_key("version"))
-        {
-            return Err(ManifestError::LegacySchema);
-        }
-        let raw: RawManifest = serde_json::from_value(value)
+        let raw: RawManifest = serde_json::from_slice(bytes)
             .map_err(|error| ManifestError::Json(error.to_string()))?;
         if raw.version != MANIFEST_VERSION {
             return Err(ManifestError::Version(raw.version));
@@ -537,10 +529,6 @@ pub enum ManifestSelectionError {
 pub enum ManifestError {
     #[error("invalid {MANIFEST_FILE_NAME}: {0}")]
     Json(String),
-    #[error(
-        "legacy {MANIFEST_FILE_NAME} schema is unsupported; add version, recipientPolicies, and recipientPolicy fields"
-    )]
-    LegacySchema,
     #[error("unsupported {MANIFEST_FILE_NAME} version {0}; expected {MANIFEST_VERSION}")]
     Version(u64),
     #[error("invalid recipient policy {0:?}: {1}")]
