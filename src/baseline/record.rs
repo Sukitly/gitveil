@@ -237,7 +237,7 @@ impl BaselineRecord {
     }
 
     #[must_use]
-    pub fn with_pending_conflict(mut self, theirs_sha256: String) -> Self {
+    pub(crate) fn with_pending_conflict(mut self, theirs_sha256: String) -> Self {
         self.pending_conflict = Some(theirs_sha256);
         self
     }
@@ -246,7 +246,7 @@ impl BaselineRecord {
         self.envelope.as_bytes()
     }
 
-    pub fn pending_conflict(&self) -> Option<&str> {
+    pub(crate) fn pending_conflict(&self) -> Option<&str> {
         self.pending_conflict.as_deref()
     }
 

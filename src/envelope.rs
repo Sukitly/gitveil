@@ -26,11 +26,11 @@ use crate::source::{NodePath, PathSegment, Scalar};
 pub const ENVELOPE_VERSION: u32 = 2;
 pub const ENVELOPE_CIPHER: &str = "xchacha20poly1305";
 pub const RECIPIENT_SCHEME: &str = "age-mlkem768x25519";
-pub const LEAF_TOKEN_PREFIX: &str = "GV2[";
-pub const LEAF_TOKEN_SUFFIX: &str = "]";
-pub const LEAF_NONCE_BYTES: usize = 24;
-pub const LEAF_TAG_BYTES: usize = 16;
-pub const MAC_BYTES: usize = 32;
+const LEAF_TOKEN_PREFIX: &str = "GV2[";
+const LEAF_TOKEN_SUFFIX: &str = "]";
+pub(crate) const LEAF_NONCE_BYTES: usize = 24;
+const LEAF_TAG_BYTES: usize = 16;
+const MAC_BYTES: usize = 32;
 
 const AGE_ARMOR_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
 const AGE_ARMOR_FOOTER: &str = "-----END AGE ENCRYPTED FILE-----";
@@ -47,7 +47,7 @@ const SCALAR_TAG_DATETIME: u8 = 0x06;
 const SCALAR_FLAG_HAS_RAW: u8 = 0x80;
 /// Bucket size in bytes for leaf plaintext padding to conceal short scalar
 /// types (`null`, `bool`, empty string) and exact short secret lengths.
-pub(crate) const LEAF_PADDING_BUCKET: usize = 32;
+const LEAF_PADDING_BUCKET: usize = 32;
 const LEAF_LEN_PREFIX_BYTES: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,7 +57,7 @@ pub struct WrappedRecipient {
 }
 
 impl WrappedRecipient {
-    pub fn new(recipient: AgeRecipient, wrapped_key: String) -> Result<Self, EnvelopeError> {
+    pub(crate) fn new(recipient: AgeRecipient, wrapped_key: String) -> Result<Self, EnvelopeError> {
         validate_wrapped_key(&wrapped_key)?;
         Ok(Self {
             recipient,
@@ -65,11 +65,11 @@ impl WrappedRecipient {
         })
     }
 
-    pub fn recipient(&self) -> &AgeRecipient {
+    pub(crate) fn recipient(&self) -> &AgeRecipient {
         &self.recipient
     }
 
-    pub fn wrapped_key(&self) -> &str {
+    pub(crate) fn wrapped_key(&self) -> &str {
         &self.wrapped_key
     }
 }
@@ -179,7 +179,7 @@ impl CiphertextEnvelope {
 
     /// Parses and validates a Gitveil v2 ciphertext envelope without requiring
     /// any private key.
-    pub fn parse_any(input: &[u8]) -> Result<Self, EnvelopeError> {
+    pub(crate) fn parse_any(input: &[u8]) -> Result<Self, EnvelopeError> {
         let text = std::str::from_utf8(input).map_err(|_| EnvelopeError::NonUtf8)?;
         let raw: RawEnvelope =
             serde_json::from_str(text).map_err(|error| EnvelopeError::Json(error.to_string()))?;
@@ -233,7 +233,7 @@ impl CiphertextEnvelope {
 
     /// Serializes the envelope as canonical pretty-printed JSON with a
     /// trailing newline.
-    pub fn to_json_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
+    pub(crate) fn to_json_bytes(&self) -> Result<Vec<u8>, EnvelopeError> {
         let serialized = SerializedEnvelope {
             version: ENVELOPE_VERSION,
             format: self.format.as_str(),
@@ -261,7 +261,7 @@ impl CiphertextEnvelope {
         self.format
     }
 
-    pub fn recipients(&self) -> &[WrappedRecipient] {
+    pub(crate) fn recipients(&self) -> &[WrappedRecipient] {
         &self.recipients
     }
 
@@ -269,15 +269,15 @@ impl CiphertextEnvelope {
         &self.age_recipients
     }
 
-    pub fn data(&self) -> &EncryptedNode {
+    pub(crate) fn data(&self) -> &EncryptedNode {
         &self.data
     }
 
-    pub fn layout_ciphertext(&self) -> &str {
+    pub(crate) fn layout_ciphertext(&self) -> &str {
         &self.layout
     }
 
-    pub fn mac(&self) -> &str {
+    pub(crate) fn mac(&self) -> &str {
         &self.mac
     }
 
@@ -292,7 +292,7 @@ impl CiphertextEnvelope {
     }
 
     /// Returns the canonical byte transcript authenticated by the envelope MAC.
-    pub fn mac_input(&self) -> Vec<u8> {
+    pub(crate) fn mac_input(&self) -> Vec<u8> {
         build_mac_input(self.format, &self.data, &self.layout)
     }
 }
@@ -497,7 +497,7 @@ pub(crate) fn decode_leaf_token(
     Ok((nonce, raw[LEAF_NONCE_BYTES..].to_vec()))
 }
 
-pub(crate) fn is_valid_leaf_token(token: &str) -> bool {
+fn is_valid_leaf_token(token: &str) -> bool {
     decode_leaf_token(token).is_ok()
 }
 

@@ -146,7 +146,7 @@ pub(crate) fn decrypt_source(
 /// Incrementally updates an existing ciphertext envelope to match `desired`,
 /// reusing the existing data key and preserving every unchanged leaf and layout
 /// token byte-for-byte.
-pub fn edit_existing(
+pub(crate) fn edit_existing(
     baseline: &[u8],
     desired: &SourceDocument,
     identities: &[age::pq::Identity],
@@ -190,7 +190,7 @@ pub fn edit_existing(
 
 /// Rewraps an envelope's existing data key to match `target` recipients without
 /// touching any encrypted data leaf, layout token, or envelope MAC.
-pub fn rewrap(
+pub(crate) fn rewrap(
     baseline: &[u8],
     expected_format: SourceFormat,
     target: &AgeRecipientPolicy,
@@ -225,7 +225,7 @@ pub fn rewrap(
 
 /// Decrypts an existing envelope and re-encrypts its entire content under a
 /// fresh random data key for `target` recipients.
-pub fn rotate(
+pub(crate) fn rotate(
     baseline: &[u8],
     expected_format: SourceFormat,
     target: &AgeRecipientPolicy,

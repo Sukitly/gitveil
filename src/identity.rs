@@ -16,7 +16,7 @@ use zeroize::Zeroize;
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::recipient::AgeRecipient;
 
-pub(crate) const IDENTITY_FILE_ENV: &str = "GITVEIL_IDENTITY_FILE";
+const IDENTITY_FILE_ENV: &str = "GITVEIL_IDENTITY_FILE";
 const MAX_IDENTITY_FILE_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct GeneratedIdentity {

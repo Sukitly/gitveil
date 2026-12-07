@@ -9,20 +9,20 @@ use crate::semantic::merge::{PartialMerge, merge_partial};
 use crate::source::{Layout, LayoutMerge, Node, NodePath, SourceDocument};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DocumentConflict {
+pub(crate) enum DocumentConflict {
     Path(NodePath),
     Layout,
 }
 
-pub struct DocumentMerge {
-    pub ours_merged: SourceDocument,
-    pub theirs_merged: SourceDocument,
-    pub conflicts: Vec<DocumentConflict>,
-    pub has_root_or_order_conflict: bool,
+pub(crate) struct DocumentMerge {
+    pub(crate) ours_merged: SourceDocument,
+    pub(crate) theirs_merged: SourceDocument,
+    pub(crate) conflicts: Vec<DocumentConflict>,
+    pub(crate) has_root_or_order_conflict: bool,
 }
 
 impl DocumentMerge {
-    pub fn is_clean(&self) -> bool {
+    pub(crate) fn is_clean(&self) -> bool {
         self.conflicts.is_empty()
     }
 }
@@ -34,7 +34,7 @@ impl DocumentMerge {
 /// template comments, and independent dotenv header/key/trailing entries) are
 /// applied into both `ours_merged` and `theirs_merged`. Every conflicting path
 /// keeps `ours` in `ours_merged` and `theirs` in `theirs_merged`.
-pub fn merge_documents(
+pub(crate) fn merge_documents(
     base: &SourceDocument,
     ours: &SourceDocument,
     theirs: &SourceDocument,

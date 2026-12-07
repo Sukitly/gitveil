@@ -62,7 +62,7 @@ pub struct Leaf {
 }
 
 impl Leaf {
-    pub fn new(scalar: Scalar) -> Self {
+    fn new(scalar: Scalar) -> Self {
         Self { scalar, raw: None }
     }
 
@@ -70,7 +70,7 @@ impl Leaf {
         Self { scalar, raw }
     }
 
-    pub fn scalar(&self) -> &Scalar {
+    pub(crate) fn scalar(&self) -> &Scalar {
         &self.scalar
     }
 
@@ -223,7 +223,7 @@ impl Node {
         Self::Scalar(Leaf::new(scalar))
     }
 
-    pub fn at_path_mut(&mut self, path: &NodePath) -> Option<&mut Self> {
+    pub(crate) fn at_path_mut(&mut self, path: &NodePath) -> Option<&mut Self> {
         let mut current = self;
         for segment in path.segments() {
             while let Self::Tagged { value, .. } = current {
@@ -292,7 +292,7 @@ impl NodePath {
 
     /// Unambiguous canonical encoding of the path segments (`$/k:.../i:...`),
     /// immune to keys containing `.`, `[`, `/`, or `~`.
-    pub fn canonical_key(&self) -> String {
+    pub(crate) fn canonical_key(&self) -> String {
         let mut encoded = String::from("$");
         for segment in &self.0 {
             encoded.push('/');
@@ -320,7 +320,7 @@ impl NodePath {
 
     /// Top-level synchronization unit key, or `"$"` when the root is not a
     /// mapping.
-    pub fn top_level_unit(&self) -> &str {
+    pub(crate) fn top_level_unit(&self) -> &str {
         match self.0.first() {
             Some(PathSegment::Key(key)) => key.as_str(),
             _ => "$",
@@ -588,7 +588,7 @@ impl Layout {
         Self::new_for_format(SourceFormat::Json, line_ending, trailing_newline)
     }
 
-    pub fn new_for_format(
+    pub(crate) fn new_for_format(
         format: SourceFormat,
         line_ending: LineEnding,
         trailing_newline: bool,
