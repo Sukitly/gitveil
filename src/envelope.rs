@@ -40,6 +40,10 @@ const SCALAR_TAG_FLOAT: u8 = 0x03;
 const SCALAR_TAG_BOOL: u8 = 0x04;
 const SCALAR_TAG_NULL: u8 = 0x05;
 const SCALAR_TAG_DATETIME: u8 = 0x06;
+/// Bucket size in bytes for leaf plaintext padding to conceal short scalar
+/// types (`null`, `bool`, empty string) and exact short secret lengths.
+pub(crate) const LEAF_PADDING_BUCKET: usize = 32;
+const LEAF_LEN_PREFIX_BYTES: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrappedRecipient {
@@ -341,21 +345,46 @@ pub(crate) fn layout_aad(format: SourceFormat) -> Vec<u8> {
     aad
 }
 
-/// Encodes a typed scalar into its tagged binary plaintext representation.
+/// Encodes a typed scalar into its length-prefixed, bucket-padded binary
+/// plaintext representation: `[len_u32_be][tag][payload][0x00 padding]`,
+/// padded to the next multiple of `LEAF_PADDING_BUCKET` bytes.
 pub(crate) fn encode_scalar(scalar: &Scalar) -> Vec<u8> {
-    match scalar {
+    let raw = match scalar {
         Scalar::String(value) => tagged_bytes(SCALAR_TAG_STRING, value.as_bytes()),
         Scalar::Integer(value) => tagged_bytes(SCALAR_TAG_INTEGER, value.as_bytes()),
         Scalar::Float(value) => tagged_bytes(SCALAR_TAG_FLOAT, value.as_bytes()),
         Scalar::Bool(value) => vec![SCALAR_TAG_BOOL, u8::from(*value)],
         Scalar::Null => vec![SCALAR_TAG_NULL],
         Scalar::DateTime(value) => tagged_bytes(SCALAR_TAG_DATETIME, value.as_bytes()),
-    }
+    };
+    let unpadded_total = LEAF_LEN_PREFIX_BYTES + raw.len();
+    let padded_total = unpadded_total.div_ceil(LEAF_PADDING_BUCKET).max(1) * LEAF_PADDING_BUCKET;
+    let mut out = vec![0_u8; padded_total];
+    let len = u32::try_from(raw.len()).unwrap_or(u32::MAX);
+    out[..LEAF_LEN_PREFIX_BYTES].copy_from_slice(&len.to_be_bytes());
+    out[LEAF_LEN_PREFIX_BYTES..unpadded_total].copy_from_slice(&raw);
+    out
 }
 
-/// Decodes a tagged binary plaintext payload back into a typed `Scalar`.
+/// Decodes a bucket-padded tagged binary plaintext payload back into a typed
+/// `Scalar`, rejecting malformed length prefixes or non-zero padding bytes.
 pub(crate) fn decode_scalar(bytes: &[u8]) -> Result<Scalar, EnvelopeError> {
-    let Some((&tag, payload)) = bytes.split_first() else {
+    if bytes.len() < LEAF_PADDING_BUCKET || !bytes.len().is_multiple_of(LEAF_PADDING_BUCKET) {
+        return Err(EnvelopeError::InvalidScalar);
+    }
+    let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let unpadded_end = LEAF_LEN_PREFIX_BYTES
+        .checked_add(len)
+        .ok_or(EnvelopeError::InvalidScalar)?;
+    if len == 0 || unpadded_end > bytes.len() {
+        return Err(EnvelopeError::InvalidScalar);
+    }
+    let expected_padded = unpadded_end.div_ceil(LEAF_PADDING_BUCKET).max(1) * LEAF_PADDING_BUCKET;
+    if bytes.len() != expected_padded || bytes[unpadded_end..].iter().any(|&b| b != 0) {
+        return Err(EnvelopeError::InvalidScalar);
+    }
+    let inner = &bytes[LEAF_LEN_PREFIX_BYTES..unpadded_end];
+    let Some((&tag, payload)) = inner.split_first() else {
         return Err(EnvelopeError::InvalidScalar);
     };
     match tag {
@@ -423,6 +452,53 @@ pub(crate) fn ciphertext_has_conflict_markers(input: &[u8]) -> bool {
     text.lines().any(|line| {
         line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>")
     })
+}
+
+/// Read-only structural recognizer for legacy v1 (Gitveil 0.1/0.2 SOPS)
+/// ciphertext blobs in Git history. Used strictly by `gitveil verify` so
+/// repositories upgraded from 0.2.0 do not treat historical v1 SOPS ciphertext
+/// commits as plaintext leaks or corrupt v2 envelopes. Gitveil never decrypts
+/// or writes SOPS envelopes.
+pub fn is_legacy_v1_sops_envelope(input: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(input) else {
+        return false;
+    };
+    if !text.contains("ENC[AES256_GCM,data:") {
+        return false;
+    }
+    // Dotenv SOPS format: flat `sops_*` keys at the bottom of the file.
+    if text
+        .lines()
+        .any(|line| line.starts_with("sops_mac=ENC[AES256_GCM,"))
+        && text
+            .lines()
+            .any(|line| line.starts_with("sops_lastmodified="))
+        && text.lines().any(|line| line.starts_with("sops_version="))
+    {
+        return true;
+    }
+    // JSON SOPS format: top-level `"sops"` object with `mac`, `lastmodified`, and `version`.
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(serde_json::Value::Object(sops)) = map.get("sops")
+    {
+        return sops
+            .get("mac")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|mac| mac.starts_with("ENC[AES256_GCM,"))
+            && sops.contains_key("lastmodified")
+            && sops.contains_key("version");
+    }
+    // TOML / YAML SOPS format: `[sops]` table or `sops:` mapping with `mac`, `lastmodified`, `version`.
+    let has_sops_section = text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == "sops:" || trimmed == "[sops]"
+    });
+    let has_mac = text.contains("mac: ENC[AES256_GCM,")
+        || text.contains("mac = \"ENC[AES256_GCM,")
+        || text.contains("mac = 'ENC[AES256_GCM,");
+    let has_lastmodified = text.contains("lastmodified:") || text.contains("lastmodified =");
+    let has_version = text.contains("version:") || text.contains("version =");
+    has_sops_section && has_mac && has_lastmodified && has_version
 }
 
 fn tagged_bytes(tag: u8, payload: &[u8]) -> Vec<u8> {

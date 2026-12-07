@@ -744,7 +744,7 @@ fn run_resolve(current: &Path, paths: &[String]) -> Result<RunOutcome> {
 
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value)
-        .map_err(|error| GitveilError::new(ErrorCategory::Integrity, error.to_string()))?;
+        .map_err(|error| GitveilError::new(ErrorCategory::Internal, error.to_string()))?;
     println!("{text}");
     Ok(())
 }

@@ -47,7 +47,11 @@ Unwrapping verifies both the version byte and constant-time equality of the reci
 
 ### Scalar Leaf Plaintext
 
-Each scalar leaf in `data` is encoded as a 1-byte type tag followed by its payload before encryption:
+Each scalar leaf in `data` is encoded as a 4-byte big-endian unpadded length prefix, followed by a 1-byte type tag and its payload, then zero-padded (`0x00`) to the next multiple of 32 bytes before encryption:
+
+```text
+u32_be(1 + len(payload)) || tag (1 byte) || payload || 0x00 * pad
+```
 
 | Tag | Type | Payload |
 |---|---|---|
@@ -58,7 +62,7 @@ Each scalar leaf in `data` is encoded as a 1-byte type tag followed by its paylo
 | `0x05` | Null | Empty |
 | `0x06` | DateTime | RFC 3339 / TOML UTF-8 bytes |
 
-Scalar types are therefore encrypted inside each leaf and never leaked in plaintext metadata.
+Bucket padding ensures that `null`, `bool`, empty strings, and all short scalars up to 27 bytes produce identical 32-byte padded plaintexts (and identical `GV2[...]` ciphertext lengths), concealing scalar types and exact lengths for short secrets. Coarse bucket size (32-byte multiples) remains observable for longer values.
 
 ### Leaf AAD
 
@@ -95,6 +99,12 @@ Where `encode_tree` walks the exact ordered JSON structure:
 - Mapping: `0x01 || u64_be(entry_count) || (len(key) || key || encode_tree(value))*`
 - Sequence: `0x02 || u64_be(item_count) || encode_tree(item)*`
 - Leaf: `0x03 || len(token) || token`
+
+## Threat Model Boundaries
+
+- **Envelope integrity vs. author authentication**: The whole-envelope `HMAC-SHA256` proves that the envelope was constructed by a party knowing the file's `DEK`, preventing unauthenticated tampering, truncation, or cross-file leaf splicing. Because `age` public keys are public, any party with write access to the Git repository can generate a fresh `DEK`, encrypt a brand-new valid envelope to the listed recipients, or roll back a `.gitveil` file to an earlier historical commit. Defending against unauthorized repository writes or commit rollbacks requires Git commit signing and branch protection rules.
+- **Revocation and Git history**: `gitveil recipient remove` rotates the current file `DEK` and excludes the removed recipient from future commits, but it cannot erase historical commits already present in Git. Any previously authorized member who still holds their old private identity can decrypt earlier commits in repository history; revoking a member therefore requires rotating the underlying upstream credentials (API keys, passwords, certificates) in addition to running `gitveil recipient remove`.
+- **Key names and tree shape**: Mapping keys, sequence lengths, and coarse 32-byte padded leaf length buckets are visible in ciphertext envelopes by design to enable keyless `status`, diffable Git merges, and per-leaf incremental updates. Secret values, private identities, and decrypted comments are never stored in plaintext.
 
 ## Stability Guarantees
 

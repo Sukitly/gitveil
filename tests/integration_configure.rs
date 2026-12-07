@@ -34,7 +34,7 @@ fn init_preserves_recipient_order_without_echoing_or_writing_unrelated_state() {
     let second = fixture.add_identity();
     let before_index = index_snapshot(&fixture);
     let mut command = fixture.command_without_identity(fixture.binary());
-    command.env_remove("SOPS_BIN").args([
+    command.args([
         "init",
         "--policy",
         "team",
@@ -291,11 +291,9 @@ fn init_accepts_a_linked_worktree_root() {
     );
     assert!(linked.join(".git").is_file(), "linked worktree marker");
     let mut command = fixture.command_without_identity(fixture.binary());
-    command.current_dir(&linked).env_remove("SOPS_BIN").args([
-        "init",
-        "--recipient",
-        fixture.recipient(),
-    ]);
+    command
+        .current_dir(&linked)
+        .args(["init", "--recipient", fixture.recipient()]);
     assert_success(command_output(&mut command), "linked worktree init");
     assert!(linked.join(".gitveilrc.json").is_file());
     assert!(!fixture.root().join(".gitveilrc.json").exists());
@@ -417,15 +415,13 @@ fn add_predeclares_missing_plaintext_and_installs_an_effective_managed_block() {
 }
 
 #[test]
-fn add_works_without_sops_and_overrides_a_broad_file_ignore_safely() {
+fn add_works_keylessly_and_overrides_a_broad_file_ignore_safely() {
     let fixture = GitFixture::new();
     assert_success(init(&fixture), "init");
     fs::write(fixture.root().join(".gitignore"), "*.env*\n").expect("broad ignore");
     fs::write(fixture.root().join(".env"), "A=1\n").expect("source");
     let mut command = fixture.command_without_identity(fixture.binary());
-    command
-        .env_remove("SOPS_BIN")
-        .args(["add", ".env", "--format", "dotenv"]);
+    command.args(["add", ".env", "--format", "dotenv"]);
     assert_success(command_output(&mut command), "keyless add");
     assert_eq!(
         fixture

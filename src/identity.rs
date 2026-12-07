@@ -152,6 +152,17 @@ pub(crate) fn load_identities(
             format!("identity path is not a regular file: {}", path.display()),
         ));
     }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(GitveilError::new(
+            ErrorCategory::IdentityUnavailable,
+            format!(
+                "identity file {} has overly permissive mode {mode:04o}; run `chmod 600 {}`",
+                path.display(),
+                path.display()
+            ),
+        ));
+    }
     if metadata.len() > MAX_IDENTITY_FILE_BYTES {
         return Err(GitveilError::new(
             ErrorCategory::IdentityUnavailable,

@@ -2,10 +2,14 @@
 //! paths inside the workspace root without following symlinks, plus shared
 //! atomic publication and secret-file wiping primitives.
 
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+
+use rand::Rng;
 
 use crate::error::{GitveilError, Result};
 use crate::path::ManagedPath;
@@ -162,8 +166,9 @@ pub(crate) fn write_atomic(
     write_atomic_with_hooks(root, path, bytes, mode, replace, || Ok(()), || Ok(()))
 }
 
-/// Atomically writes a managed workspace file with optional fault-injection
-/// hooks before persistence and before parent directory sync.
+/// Atomically writes a managed workspace file directly through its confined
+/// parent directory descriptor with optional fault-injection hooks before
+/// persistence and before parent directory sync.
 #[cfg(unix)]
 pub(crate) fn write_atomic_with_hooks(
     root: &Path,
@@ -174,43 +179,213 @@ pub(crate) fn write_atomic_with_hooks(
     before_persist: impl FnOnce() -> Result<()>,
     before_dir_sync: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    validate_managed_path(root, path)?;
+    use rustix::fs::{RenameFlags, fchmod, fsync, renameat, renameat_with};
+
+    let (parent_fd, leaf_name) = open_confined_parent(root, path)?;
     let target = path.join_to(root);
-    let parent = target
-        .parent()
-        .ok_or_else(|| GitveilError::configuration("repository path has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+    let parent_path = target.parent().map(Path::to_path_buf);
+
+    let (tmp_name, mut file) = create_temp_in_dir(&parent_fd, mode, parent_path.as_ref())?;
+    let mut guard = TempFileGuard {
+        dir: &parent_fd,
+        name: tmp_name,
+        active: true,
+    };
+
+    fchmod(&file, unix_mode(mode)).map_err(|error| {
+        let io_err = io::Error::from(error);
         GitveilError::io(
-            "create workspace replacement",
-            Some(parent.to_path_buf()),
-            &error,
+            "set workspace file permissions",
+            Some(target.clone()),
+            &io_err,
         )
     })?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))
-        .and_then(|()| temporary.write_all(bytes))
-        .and_then(|()| temporary.as_file_mut().sync_all())
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
         .map_err(|error| GitveilError::io("write workspace file", Some(target.clone()), &error))?;
+    drop(file);
+
     before_persist()?;
     if replace {
-        temporary.persist(&target).map_err(|error| {
-            GitveilError::io("replace workspace file", Some(target.clone()), &error.error)
+        renameat(&parent_fd, &guard.name, &parent_fd, &leaf_name).map_err(|error| {
+            let io_err = io::Error::from(error);
+            GitveilError::io("replace workspace file", Some(target.clone()), &io_err)
         })?;
     } else {
-        temporary.persist_noclobber(&target).map_err(|error| {
-            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+        renameat_with(
+            &parent_fd,
+            &guard.name,
+            &parent_fd,
+            &leaf_name,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| {
+            if error == rustix::io::Errno::EXIST {
                 GitveilError::configuration(format!(
                     "{path} already exists; init never replaces a manifest"
                 ))
             } else {
-                GitveilError::io("create workspace file", Some(target.clone()), &error.error)
+                let io_err = io::Error::from(error);
+                GitveilError::io("create workspace file", Some(target.clone()), &io_err)
             }
         })?;
     }
+    guard.active = false;
+
     before_dir_sync()?;
-    sync_directory(parent)?;
+    fsync(&parent_fd).map_err(|error| {
+        let io_err = io::Error::from(error);
+        GitveilError::io("sync repository directory", parent_path, &io_err)
+    })?;
     Ok(())
+}
+
+#[cfg(unix)]
+struct TempFileGuard<'a> {
+    dir: &'a OwnedFd,
+    name: String,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = rustix::fs::unlinkat(self.dir, &self.name, rustix::fs::AtFlags::empty());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::cast_possible_truncation)]
+fn unix_mode(mode: u32) -> rustix::fs::Mode {
+    rustix::fs::Mode::from_raw_mode((mode & 0o777) as _)
+}
+
+#[cfg(unix)]
+fn create_temp_in_dir(
+    parent_fd: &OwnedFd,
+    mode: u32,
+    parent_path: Option<&PathBuf>,
+) -> Result<(String, File)> {
+    use rustix::fs::{OFlags, openat};
+
+    let mut random = [0_u8; 12];
+    for _ in 0..16 {
+        rand::rng().fill_bytes(&mut random);
+        let name = format!(".gitveil-tmp-{}", hex::encode(random));
+        match openat(
+            parent_fd,
+            &name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            unix_mode(mode),
+        ) {
+            Ok(fd) => return Ok((name, File::from(fd))),
+            Err(error) if error == rustix::io::Errno::EXIST => {}
+            Err(error) => {
+                let io_err = io::Error::from(error);
+                return Err(GitveilError::io(
+                    "create workspace replacement",
+                    parent_path.cloned(),
+                    &io_err,
+                ));
+            }
+        }
+    }
+    Err(GitveilError::io(
+        "create workspace replacement",
+        parent_path.cloned(),
+        &io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary filename",
+        ),
+    ))
+}
+
+#[cfg(unix)]
+fn open_confined_parent(root: &Path, path: &ManagedPath) -> Result<(OwnedFd, OsString)> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
+
+    let root_fd = File::open(root).map_err(|error| {
+        GitveilError::io("open workspace root", Some(root.to_path_buf()), &error)
+    })?;
+    let mut current = openat(
+        &root_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        GitveilError::path(path, &format!("could not open workspace root: {error}"))
+    })?;
+    let components = path.as_path().components().collect::<Vec<_>>();
+    let Some((leaf, parents)) = components.split_last() else {
+        return Err(GitveilError::path(path, "path is empty"));
+    };
+    let Component::Normal(leaf_name) = leaf else {
+        return Err(GitveilError::path(path, "path is not normalized"));
+    };
+    for component in parents {
+        let Component::Normal(component) = component else {
+            return Err(GitveilError::path(path, "path is not normalized"));
+        };
+        let opened = openat(
+            &current,
+            *component,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|error| {
+            GitveilError::path(
+                path,
+                &format!("component cannot be opened without following links: {error}"),
+            )
+        })?;
+        let stat = fstat(&opened).map_err(|error| {
+            GitveilError::path(path, &format!("component metadata is unavailable: {error}"))
+        })?;
+        if !FileType::from_raw_mode(stat.st_mode).is_dir() {
+            return Err(GitveilError::path(
+                path,
+                "managed parent is not a directory",
+            ));
+        }
+        match statat(&opened, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {
+                return Err(GitveilError::path(
+                    path,
+                    "submodule boundary is not allowed",
+                ));
+            }
+            Err(error) if error == rustix::io::Errno::NOENT => {}
+            Err(error) => {
+                return Err(GitveilError::path(
+                    path,
+                    &format!("could not inspect submodule boundary: {error}"),
+                ));
+            }
+        }
+        current = opened;
+    }
+    // Verify existing target leaf (if any) is a regular file, not a symlink or directory.
+    match statat(&current, *leaf_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => {
+            if !FileType::from_raw_mode(stat.st_mode).is_file() {
+                return Err(GitveilError::path(
+                    path,
+                    "managed leaf is not a regular file",
+                ));
+            }
+        }
+        Err(error) if error == rustix::io::Errno::NOENT => {}
+        Err(error) => {
+            return Err(GitveilError::path(
+                path,
+                &format!("could not inspect target leaf: {error}"),
+            ));
+        }
+    }
+    Ok((current, leaf_name.to_os_string()))
 }
 
 /// Best-effort in-place zeroing of an open regular file before unlink.

@@ -81,6 +81,11 @@ fn check_identity(current: &Path) -> DoctorCheck {
                 detail: format!("post-quantum identity available ({fps})"),
             }
         }
+        Err(error) if error.to_string().contains("overly permissive mode") => DoctorCheck {
+            name: "identity".to_owned(),
+            severity: CheckSeverity::Error,
+            detail: error.to_string(),
+        },
         Err(_) => DoctorCheck {
             name: "identity".to_owned(),
             severity: CheckSeverity::Warning,
