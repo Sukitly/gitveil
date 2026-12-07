@@ -91,7 +91,15 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
             }
             output.push_str(key);
             output.push('=');
-            output.push_str(&render_value(value, style.quote));
+            let preferred = if style.quote == QuoteStyle::Unquoted
+                && value.is_empty()
+                && style.inline_comment.is_some()
+            {
+                QuoteStyle::Double
+            } else {
+                style.quote
+            };
+            output.push_str(&render_value(value, preferred));
             if let Some(comment) = &style.inline_comment {
                 output.push(' ');
                 output.push_str(comment);
@@ -231,7 +239,7 @@ fn decode_double(value: &str) -> Result<String, SourceError> {
 /// escaping for such values changes what third-party dotenv loaders read.
 fn render_value(value: &str, preferred: QuoteStyle) -> String {
     let candidate = match preferred {
-        QuoteStyle::Unquoted => (!value.is_empty()).then(|| value.to_owned()),
+        QuoteStyle::Unquoted => Some(value.to_owned()),
         QuoteStyle::Single => Some(format!("'{value}'")),
         QuoteStyle::Double => None,
     };

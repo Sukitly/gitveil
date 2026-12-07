@@ -32,13 +32,27 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
         LineEnding::detect(input),
         input.ends_with('\n'),
     );
-    let (template, aliases) = scrub_lossless_template(&syntax, input, document_count)?;
+    let (body, replacements, aliases) = scrub_lossless_template(&syntax, input, document_count)?;
     for path in aliases {
         if !root.remove_at_path(&path) {
             return Err(SourceError::LayoutMismatch(path));
         }
     }
-    layout.set_template(template);
+    let placeholders = replacements
+        .into_iter()
+        .map(
+            |replacement| match root.at_path(&replacement.path).and_then(Node::scalar) {
+                Some(scalar) => Placeholder::with_raw(
+                    replacement.token,
+                    replacement.path,
+                    replacement.raw_source,
+                    scalar.clone(),
+                ),
+                None => Placeholder::new(replacement.token, replacement.path),
+            },
+        )
+        .collect();
+    layout.set_template(Template::new(body, placeholders));
     Ok(SourceDocument::new(SourceFormat::Yaml, root, layout))
 }
 
@@ -138,9 +152,19 @@ fn substitute_single_pass(
         };
         let end = start + placeholder.token().len();
         let replacement = match root.at_path(placeholder.path()) {
-            Some(node) if node.scalar().is_some() => render_scalar(node)?,
-            _ if allow_missing => "null".to_owned(),
-            _ => return Err(SourceError::LayoutMismatch(placeholder.path().clone())),
+            Some(node) => match node.scalar() {
+                Some(scalar) => {
+                    if let Some(raw) = placeholder.preserved_raw(scalar) {
+                        raw.to_owned()
+                    } else {
+                        render_scalar_in_context(node, body, start, placeholder.raw_source())?
+                    }
+                }
+                None if allow_missing => "null".to_owned(),
+                None => return Err(SourceError::LayoutMismatch(placeholder.path().clone())),
+            },
+            None if allow_missing => "null".to_owned(),
+            None => return Err(SourceError::LayoutMismatch(placeholder.path().clone())),
         };
         spans.push((start, end, replacement));
     }
@@ -206,9 +230,17 @@ fn reconcile_yaml_mapping(
 }
 
 fn node_to_yaml_edit(node: &Node) -> Result<YamlNode, SourceError> {
-    let value = to_yaml_value(node)?;
-    let rendered =
-        yaml_serde::to_string(&value).map_err(|error| generate_error(error.to_string()))?;
+    let rendered = match node.scalar() {
+        Some(Scalar::String(text) | Scalar::DateTime(text))
+            if text.contains('\n') || text.contains('\r') =>
+        {
+            format!("{}\n", render_double_quoted_yaml_string(text))
+        }
+        _ => {
+            let value = to_yaml_value(node)?;
+            yaml_serde::to_string(&value).map_err(|error| generate_error(error.to_string()))?
+        }
+    };
     let file = rendered
         .parse::<YamlFile>()
         .map_err(|error| generate_error(error.to_string()))?;
@@ -262,13 +294,14 @@ struct YamlReplacement {
     end: usize,
     token: String,
     path: NodePath,
+    raw_source: String,
 }
 
 fn scrub_lossless_template(
     file: &YamlFile,
     input: &str,
     document_count: usize,
-) -> Result<(Template, Vec<NodePath>), SourceError> {
+) -> Result<(String, Vec<YamlReplacement>, Vec<NodePath>), SourceError> {
     let mut replacements = Vec::new();
     let mut references = Vec::new();
     for (index, document) in file.documents().enumerate() {
@@ -287,7 +320,7 @@ fn scrub_lossless_template(
     }
     replacements.sort_by_key(|replacement| std::cmp::Reverse(replacement.start));
     let mut body = input.to_owned();
-    for replacement in &replacements {
+    for replacement in &mut replacements {
         if replacement.start > replacement.end
             || replacement.end > body.len()
             || !body.is_char_boundary(replacement.start)
@@ -306,17 +339,14 @@ fn scrub_lossless_template(
         } else {
             ""
         };
+        original[..original.len() - suffix.len()].clone_into(&mut replacement.raw_source);
         body.replace_range(
             replacement.start..replacement.end,
             &format!("{}{suffix}", replacement.token),
         );
     }
     replacements.reverse();
-    let placeholders = replacements
-        .into_iter()
-        .map(|replacement| Placeholder::new(replacement.token, replacement.path))
-        .collect();
-    Ok((Template::new(body, placeholders), references))
+    Ok((body, replacements, references))
 }
 
 fn walk_yaml_mapping(
@@ -401,22 +431,165 @@ fn add_yaml_scalar(
     replacements: &mut Vec<YamlReplacement>,
 ) {
     let range = scalar.byte_range();
-    let token = format!("\u{001f}GITVEIL_VALUE_{:04}\u{001f}", replacements.len());
+    let token = format!("\u{001f}GV_{}\u{001f}", path.stable_token_id());
     replacements.push(YamlReplacement {
         start: range.start as usize,
         end: range.end as usize,
         token,
         path,
+        raw_source: String::new(),
     });
 }
 
-fn render_scalar(node: &Node) -> Result<String, SourceError> {
+fn render_scalar_in_context(
+    node: &Node,
+    body: &str,
+    token_start: usize,
+    original_raw: Option<&str>,
+) -> Result<String, SourceError> {
+    if let Some(Scalar::String(text) | Scalar::DateTime(text)) = node.scalar() {
+        if text.contains('\n') || text.contains('\r') {
+            let in_flow = is_in_flow_context(body, token_start);
+            let was_literal_block = original_raw.is_some_and(|raw| raw.starts_with('|'));
+            if !in_flow && was_literal_block && can_render_literal_block(text) {
+                let base_indent = line_leading_spaces(body, token_start);
+                return Ok(render_literal_block_scalar(text, base_indent + 2));
+            }
+            return Ok(render_double_quoted_yaml_string(text));
+        }
+        let value = to_yaml_value(node)?;
+        let rendered = yaml_serde::to_string(&value).map_err(|error| SourceError::Generate {
+            format: SourceFormat::Yaml,
+            reason: error.to_string(),
+        })?;
+        let trimmed = rendered.trim_end_matches('\n');
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.starts_with("---") {
+            return Ok(render_double_quoted_yaml_string(text));
+        }
+        return Ok(trimmed.to_owned());
+    }
     let value = to_yaml_value(node)?;
     let rendered = yaml_serde::to_string(&value).map_err(|error| SourceError::Generate {
         format: SourceFormat::Yaml,
         reason: error.to_string(),
     })?;
     Ok(rendered.trim_end_matches('\n').to_owned())
+}
+
+fn is_in_flow_context(body: &str, offset: usize) -> bool {
+    let prefix = &body[..offset];
+    let mut depth = 0_usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    let mut prev: Option<char> = None;
+
+    for ch in prefix.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            prev = Some(ch);
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            prev = Some(ch);
+            continue;
+        }
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            prev = Some(ch);
+            continue;
+        }
+        match ch {
+            '#' if prev.is_none() || matches!(prev, Some(' ' | '\t' | '\n' | '\r')) => {
+                in_comment = true;
+            }
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        prev = Some(ch);
+    }
+    depth > 0
+}
+
+fn line_leading_spaces(body: &str, offset: usize) -> usize {
+    let line_start = body[..offset].rfind('\n').map_or(0, |idx| idx + 1);
+    body[line_start..offset]
+        .bytes()
+        .take_while(|byte| *byte == b' ')
+        .count()
+}
+
+fn can_render_literal_block(text: &str) -> bool {
+    !text.contains('\r')
+        && text
+            .chars()
+            .all(|ch| ch == '\n' || ch == '\t' || !ch.is_control())
+}
+
+fn render_literal_block_scalar(text: &str, content_indent: usize) -> String {
+    let chomping = if !text.ends_with('\n') {
+        "-"
+    } else if text.ends_with("\n\n") || text == "\n" {
+        "+"
+    } else {
+        ""
+    };
+    let explicit_indent = if text.starts_with(' ') { "2" } else { "" };
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let pad = " ".repeat(content_indent);
+    let mut output = format!("|{explicit_indent}{chomping}");
+    for line in body.split('\n') {
+        output.push('\n');
+        if !line.is_empty() {
+            output.push_str(&pad);
+            output.push_str(line);
+        }
+    }
+    output
+}
+
+fn render_double_quoted_yaml_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                use std::fmt::Write;
+                let code = u32::from(c);
+                if code <= 0xFF {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else if code <= 0xFFFF {
+                    let _ = write!(out, "\\u{code:04x}");
+                } else {
+                    let _ = write!(out, "\\U{code:08x}");
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn to_yaml_value(node: &Node) -> Result<yaml_serde::Value, SourceError> {

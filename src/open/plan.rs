@@ -272,27 +272,34 @@ fn choose_residual_layout(
 ) -> Layout {
     let local_residual = residual_layout(local);
     let remote_residual = residual_layout(remote);
+    let full_for = |doc: &SourceDocument| -> Layout {
+        if doc.layout().template().is_some() {
+            doc.layout().clone()
+        } else {
+            residual_layout(doc)
+        }
+    };
     if local_residual == remote_residual {
-        return local_residual;
+        return full_for(local);
     }
     let Some(baseline) = baseline else {
-        return local_residual;
+        return full_for(local);
     };
     if baseline.residual_layout_matches(local) {
-        return remote_residual;
+        return full_for(remote);
     }
     if baseline.residual_layout_matches(remote) {
-        return local_residual;
+        return full_for(local);
     }
-    // For CST-backed template formats (TOML/YAML), concurrent additions or
+    // For CST-backed template formats (TOML/YAML/JSON), concurrent additions or
     // deletions of different keys inevitably change both sides' templates.
     // Keep the local template so the CST generator reconciles the merged keys
     // without raising a spurious layout conflict.
     if structural_diff && local.layout().template().is_some() {
-        return local_residual;
+        return full_for(local);
     }
     conflicts.push(OpenConflict::Layout);
-    local_residual
+    full_for(local)
 }
 
 /// Builds the final layout: the residual winner plus each merged key's entry
@@ -323,8 +330,37 @@ fn assemble_layout(
     }
     let mut layout = residual;
     layout.set_dotenv(entries);
-    // Template layouts (non-dotenv formats) travel whole; the residual
-    // already carries the winning template.
+    if let Some(template) = layout.template_mut() {
+        for placeholder in template.placeholders_mut() {
+            let unit = placeholder.path().top_level_unit();
+            let chosen_side = merged.get(unit).map_or(Side::Local, |(_, side)| *side);
+            let (primary, secondary) = match chosen_side {
+                Side::Local => (local, remote),
+                Side::Remote => (remote, local),
+            };
+            let source_placeholder = primary
+                .layout()
+                .template()
+                .and_then(|t| {
+                    t.placeholders()
+                        .iter()
+                        .find(|p| p.path() == placeholder.path())
+                })
+                .or_else(|| {
+                    secondary.layout().template().and_then(|t| {
+                        t.placeholders()
+                            .iter()
+                            .find(|p| p.path() == placeholder.path())
+                    })
+                });
+            if let Some(src) = source_placeholder {
+                placeholder.set_raw(
+                    src.raw_source().map(str::to_owned),
+                    src.original_scalar().cloned(),
+                );
+            }
+        }
+    }
     layout
 }
 
@@ -555,8 +591,8 @@ mod tests {
                     .expect("generate")
             )
             .expect("utf-8"),
-            // Compact JSON formatting is preserved when the remote document wins.
-            "[1,2,3]"
+            // Exact inline JSON formatting is preserved when the remote document wins.
+            "[1, 2, 3]"
         );
     }
 }

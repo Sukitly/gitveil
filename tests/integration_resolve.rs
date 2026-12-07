@@ -401,3 +401,94 @@ fn open_and_seal_refuse_conflicted_ciphertext_and_point_to_resolve() {
         );
     }
 }
+
+#[test]
+fn resolve_refuses_to_overwrite_unsealed_local_plaintext_edits() {
+    let fixture = conflicted_fixture("A=ours\nB=base\n", "A=base\nB=theirs\n");
+    // Local user adds an unsealed secret line before running resolve.
+    let unsealed = "A=ours\nB=base\nLOCAL_UNSEALED=precious-unsealed-secret\n";
+    write(&fixture, "secret.env", unsealed);
+
+    let output = fixture.run_gitveil(&["resolve"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "resolve must refuse to overwrite unsealed local edits"
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("unsealed local edits"),
+        "output must explain refusal: {combined}"
+    );
+    assert!(
+        !combined.contains("precious-unsealed-secret"),
+        "output must never leak unsealed secret values"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("secret.env")).expect("read local"),
+        unsealed,
+        "unsealed local plaintext must remain untouched"
+    );
+}
+
+#[test]
+fn resolve_preserves_theirs_top_comment_edit_when_ours_adds_a_yaml_key() {
+    let fixture = GitFixture::new();
+    fixture.write_manifest(&[("config.yaml", "yaml")]);
+    assert_success(
+        fixture.run_git(&["add", ".gitveilrc.json"]),
+        "stage manifest",
+    );
+    write(&fixture, "config.yaml", "# base header\na: 1\n");
+    assert_success(fixture.run_gitveil(&["seal"]), "seal base");
+    assert_success(
+        fixture.run_git(&["add", "config.yaml.gitveil"]),
+        "add base cipher",
+    );
+    assert_success(fixture.run_git(&["commit", "-qm", "base"]), "commit base");
+
+    // Feature branch updates the top comment and a value.
+    assert_success(
+        fixture.run_git(&["checkout", "-q", "-b", "feat"]),
+        "checkout feat",
+    );
+    write(&fixture, "config.yaml", "# feat header\na: 1\n");
+    assert_success(fixture.run_gitveil(&["seal"]), "seal feat");
+    assert_success(
+        fixture.run_git(&["add", "config.yaml.gitveil"]),
+        "add feat cipher",
+    );
+    assert_success(fixture.run_git(&["commit", "-qm", "feat"]), "commit feat");
+
+    // Main branch adds a new key `b`.
+    assert_success(
+        fixture.run_git(&["checkout", "-q", "main"]),
+        "checkout main",
+    );
+    assert_success(fixture.run_gitveil(&["open"]), "sync main plaintext");
+    write(&fixture, "config.yaml", "# base header\na: 1\nb: 2\n");
+    assert_success(fixture.run_gitveil(&["seal"]), "seal main");
+    assert_success(
+        fixture.run_git(&["add", "config.yaml.gitveil"]),
+        "add main cipher",
+    );
+    assert_success(fixture.run_git(&["commit", "-qm", "main"]), "commit main");
+
+    let merge = fixture.run_git(&["merge", "--no-edit", "feat"]);
+    assert!(!merge.status.success(), "must conflict on ciphertext");
+
+    assert_success(fixture.run_gitveil(&["resolve"]), "resolve yaml conflict");
+    let resolved = fs::read_to_string(fixture.root().join("config.yaml")).expect("read yaml");
+    assert!(
+        resolved.contains("# feat header"),
+        "theirs top comment edit must be preserved:\n{resolved}"
+    );
+    assert!(
+        resolved.contains("b: 2"),
+        "ours key addition must be preserved:\n{resolved}"
+    );
+}

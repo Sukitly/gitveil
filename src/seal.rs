@@ -234,6 +234,15 @@ fn verify_result(
             ),
         ));
     }
+    actual.render_verified().map_err(|error| {
+        GitveilError::new(
+            ErrorCategory::Integrity,
+            format!(
+                "sealed ciphertext cannot be rendered back to valid plaintext at {}: {error}",
+                entry.path()
+            ),
+        )
+    })?;
     Ok(())
 }
 

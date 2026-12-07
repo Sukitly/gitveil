@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use indexmap::IndexMap;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
@@ -15,7 +17,12 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
         })?;
     let root = extract_table(syntax.as_table(), &NodePath::root())?;
     let mut placeholders = Vec::new();
-    scrub_table(syntax.as_table_mut(), &NodePath::root(), &mut placeholders);
+    scrub_table(
+        syntax.as_table_mut(),
+        &NodePath::root(),
+        &root,
+        &mut placeholders,
+    );
     let mut layout = Layout::new_for_format(
         SourceFormat::Toml,
         LineEnding::detect(input),
@@ -33,7 +40,17 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
         .body()
         .parse::<DocumentMut>()
         .map_err(|error| generate_error(error.to_string()))?;
-    reconcile_table(syntax.as_table_mut(), document.root(), &NodePath::root())?;
+    let by_token: BTreeMap<&str, &Placeholder> = template
+        .placeholders()
+        .iter()
+        .map(|placeholder| (placeholder.token(), placeholder))
+        .collect();
+    reconcile_table(
+        syntax.as_table_mut(),
+        document.root(),
+        &NodePath::root(),
+        &by_token,
+    )?;
     let mut output = syntax.to_string();
     if !document.layout().trailing_newline() {
         while output.ends_with('\n') {
@@ -107,61 +124,89 @@ fn extract_value(value: &Value, path: &NodePath) -> Result<Node, SourceError> {
     }
 }
 
-fn scrub_table(table: &mut Table, path: &NodePath, placeholders: &mut Vec<Placeholder>) {
+fn scrub_table(
+    table: &mut Table,
+    path: &NodePath,
+    root: &Node,
+    placeholders: &mut Vec<Placeholder>,
+) {
     for (key, item) in table.iter_mut() {
         let child = path.child_key(key.get());
-        scrub_item(item, &child, placeholders);
+        scrub_item(item, &child, root, placeholders);
     }
 }
 
-fn scrub_item(item: &mut Item, path: &NodePath, placeholders: &mut Vec<Placeholder>) {
+fn scrub_item(item: &mut Item, path: &NodePath, root: &Node, placeholders: &mut Vec<Placeholder>) {
     match item {
         Item::None => {}
-        Item::Value(value) => scrub_value(value, path, placeholders),
-        Item::Table(table) => scrub_table(table, path, placeholders),
-        Item::ArrayOfTables(tables) => scrub_array_of_tables(tables, path, placeholders),
+        Item::Value(value) => scrub_value(value, path, root, placeholders),
+        Item::Table(table) => scrub_table(table, path, root, placeholders),
+        Item::ArrayOfTables(tables) => scrub_array_of_tables(tables, path, root, placeholders),
     }
 }
 
 fn scrub_array_of_tables(
     tables: &mut ArrayOfTables,
     path: &NodePath,
+    root: &Node,
     placeholders: &mut Vec<Placeholder>,
 ) {
     for (index, table) in tables.iter_mut().enumerate() {
-        scrub_table(table, &path.child_index(index), placeholders);
+        scrub_table(table, &path.child_index(index), root, placeholders);
     }
 }
 
-fn scrub_value(value: &mut Value, path: &NodePath, placeholders: &mut Vec<Placeholder>) {
+fn raw_toml_literal(value: &Value) -> String {
+    let mut plain = value.clone();
+    plain.decor_mut().clear();
+    plain.to_string()
+}
+
+fn scrub_value(
+    value: &mut Value,
+    path: &NodePath,
+    root: &Node,
+    placeholders: &mut Vec<Placeholder>,
+) {
     match value {
         Value::Array(array) => {
             for (index, value) in array.iter_mut().enumerate() {
-                scrub_value(value, &path.child_index(index), placeholders);
+                scrub_value(value, &path.child_index(index), root, placeholders);
             }
         }
         Value::InlineTable(table) => {
             for (key, value) in table.iter_mut() {
-                scrub_value(value, &path.child_key(key.get()), placeholders);
+                scrub_value(value, &path.child_key(key.get()), root, placeholders);
             }
         }
         Value::String(formatted) => {
-            let token = format!(
-                "__GITVEIL_VALUE_{:04}__@{}",
-                placeholders.len(),
-                toml_string_style(formatted.display_repr().as_ref())
-            );
+            let style = toml_string_style(formatted.display_repr().as_ref());
+            let raw_source = raw_toml_literal(value);
+            let token = format!("__GV_{}__@{style}", path.stable_token_id());
             let decor = value.decor().clone();
             *value = Value::from(token.clone());
             *value.decor_mut() = decor;
-            placeholders.push(Placeholder::new(token, path.clone()));
+            let placeholder = match root.at_path(path).and_then(Node::scalar) {
+                Some(scalar) => {
+                    Placeholder::with_raw(token, path.clone(), raw_source, scalar.clone())
+                }
+                None => Placeholder::new(token, path.clone()),
+            };
+            placeholders.push(placeholder);
         }
         Value::Integer(_) | Value::Float(_) | Value::Boolean(_) | Value::Datetime(_) => {
-            let token = format!("__GITVEIL_VALUE_{:04}__", placeholders.len());
+            let raw_source = raw_toml_literal(value);
+            let token = format!("__GV_{}__", path.stable_token_id());
             let decor = value.decor().clone();
             *value = Value::from(token.clone());
             *value.decor_mut() = decor;
-            placeholders.push(Placeholder::new(token, path.clone()));
+            let placeholder = match root.at_path(path).and_then(Node::scalar) {
+                Some(scalar) => {
+                    Placeholder::with_raw(token, path.clone(), raw_source, scalar.clone())
+                }
+                None => Placeholder::new(token, path.clone()),
+            };
+            placeholders.push(placeholder);
         }
     }
 }
@@ -170,7 +215,12 @@ fn scrub_value(value: &mut Value, path: &NodePath, placeholders: &mut Vec<Placeh
 /// `Node::Mapping`: existing keys are updated in place (preserving comments,
 /// decor, and quote style), deleted keys are removed, and newly added keys are
 /// inserted cleanly.
-fn reconcile_table(table: &mut Table, node: &Node, path: &NodePath) -> Result<(), SourceError> {
+fn reconcile_table(
+    table: &mut Table,
+    node: &Node,
+    path: &NodePath,
+    placeholders: &BTreeMap<&str, &Placeholder>,
+) -> Result<(), SourceError> {
     let Node::Mapping(values) = node else {
         return Err(SourceError::LayoutMismatch(path.clone()));
     };
@@ -189,7 +239,7 @@ fn reconcile_table(table: &mut Table, node: &Node, path: &NodePath) -> Result<()
     for (key, item) in table.iter_mut() {
         let child_path = path.child_key(key.get());
         if let Some(child) = values.get(key.get()) {
-            reconcile_item(item, child, &child_path)?;
+            reconcile_item(item, child, &child_path, placeholders)?;
         }
     }
 
@@ -205,7 +255,12 @@ fn reconcile_table(table: &mut Table, node: &Node, path: &NodePath) -> Result<()
     Ok(())
 }
 
-fn reconcile_item(item: &mut Item, node: &Node, path: &NodePath) -> Result<(), SourceError> {
+fn reconcile_item(
+    item: &mut Item,
+    node: &Node,
+    path: &NodePath,
+    placeholders: &BTreeMap<&str, &Placeholder>,
+) -> Result<(), SourceError> {
     match item {
         Item::None => {
             *item = node_to_edit_item(node, path)?;
@@ -216,11 +271,11 @@ fn reconcile_item(item: &mut Item, node: &Node, path: &NodePath) -> Result<(), S
                 *item = node_to_edit_item(node, path)?;
                 Ok(())
             }
-            _ => reconcile_value(value, node, path),
+            _ => reconcile_value(value, node, path, placeholders),
         },
         Item::Table(table) => {
             if matches!(node, Node::Mapping(_)) {
-                reconcile_table(table, node, path)
+                reconcile_table(table, node, path, placeholders)
             } else {
                 *item = node_to_edit_item(node, path)?;
                 Ok(())
@@ -233,7 +288,7 @@ fn reconcile_item(item: &mut Item, node: &Node, path: &NodePath) -> Result<(), S
             };
             if tables.len() == values.len() {
                 for (index, (table, value)) in tables.iter_mut().zip(values).enumerate() {
-                    reconcile_table(table, value, &path.child_index(index))?;
+                    reconcile_table(table, value, &path.child_index(index), placeholders)?;
                 }
                 Ok(())
             } else {
@@ -244,7 +299,12 @@ fn reconcile_item(item: &mut Item, node: &Node, path: &NodePath) -> Result<(), S
     }
 }
 
-fn reconcile_value(value: &mut Value, node: &Node, path: &NodePath) -> Result<(), SourceError> {
+fn reconcile_value(
+    value: &mut Value,
+    node: &Node,
+    path: &NodePath,
+    placeholders: &BTreeMap<&str, &Placeholder>,
+) -> Result<(), SourceError> {
     match value {
         Value::Array(array) => {
             let Node::Sequence(values) = node else {
@@ -255,7 +315,7 @@ fn reconcile_value(value: &mut Value, node: &Node, path: &NodePath) -> Result<()
             };
             if array.len() == values.len() {
                 for (index, (item, node)) in array.iter_mut().zip(values).enumerate() {
-                    reconcile_value(item, node, &path.child_index(index))?;
+                    reconcile_value(item, node, &path.child_index(index), placeholders)?;
                 }
                 Ok(())
             } else {
@@ -283,7 +343,7 @@ fn reconcile_value(value: &mut Value, node: &Node, path: &NodePath) -> Result<()
             for (key, item) in table.iter_mut() {
                 let child_path = path.child_key(key.get());
                 if let Some(child) = values.get(key.get()) {
-                    reconcile_value(item, child, &child_path)?;
+                    reconcile_value(item, child, &child_path, placeholders)?;
                 }
             }
             for (key, child) in values {
@@ -294,12 +354,20 @@ fn reconcile_value(value: &mut Value, node: &Node, path: &NodePath) -> Result<()
             }
             Ok(())
         }
-        Value::String(token) if token.value().starts_with("__GITVEIL_VALUE_") => {
-            let style = token
-                .value()
+        Value::String(token) if token.value().starts_with("__GV_") => {
+            let token_str = token.value().clone();
+            let decor = value.decor().clone();
+            if let Some(scalar) = node.scalar()
+                && let Some(placeholder) = placeholders.get(token_str.as_str())
+                && let Some(raw) = placeholder.preserved_raw(scalar)
+            {
+                *value = parse_toml_literal(raw)?;
+                *value.decor_mut() = decor;
+                return Ok(());
+            }
+            let style = token_str
                 .split_once("__@")
                 .map(|(_, style)| style.to_owned());
-            let decor = value.decor().clone();
             *value = match (node, style.as_deref()) {
                 (Node::Scalar(Scalar::String(value)), Some(style)) => {
                     styled_toml_string(value, style)?
@@ -316,6 +384,17 @@ fn reconcile_value(value: &mut Value, node: &Node, path: &NodePath) -> Result<()
             Ok(())
         }
     }
+}
+
+fn parse_toml_literal(literal: &str) -> Result<Value, SourceError> {
+    let document = format!("value = {literal}\n")
+        .parse::<DocumentMut>()
+        .map_err(|error| generate_error(error.to_string()))?;
+    document
+        .get("value")
+        .and_then(Item::as_value)
+        .cloned()
+        .ok_or_else(|| generate_error("could not restore original TOML scalar"))
 }
 
 fn node_to_edit_item(node: &Node, path: &NodePath) -> Result<Item, SourceError> {
@@ -352,13 +431,29 @@ fn styled_toml_string(value: &str, style: &str) -> Result<Value, SourceError> {
             format!("'''{value}'''")
         }
         "mb" => {
-            let escaped = value
-                .replace('\\', "\\\\")
-                .replace("\"\"\"", "\\\"\\\"\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\u{0008}', "\\b")
-                .replace('\u{000c}', "\\f");
+            let mut escaped = String::with_capacity(value.len() + 8);
+            if value.starts_with('\n') {
+                escaped.push('\n');
+            }
+            let mut chars = value.chars().peekable();
+            while let Some(ch) = chars.next() {
+                match ch {
+                    '\\' => escaped.push_str("\\\\"),
+                    '"' if chars.peek() == Some(&'"') => escaped.push_str("\\\""),
+                    '\r' => escaped.push_str("\\r"),
+                    '\u{0008}' => escaped.push_str("\\b"),
+                    '\u{000c}' => escaped.push_str("\\f"),
+                    c if c.is_control() && c != '\n' && c != '\t' => {
+                        use std::fmt::Write;
+                        let _ = write!(escaped, "\\u{:04x}", u32::from(c));
+                    }
+                    other => escaped.push(other),
+                }
+            }
+            if escaped.ends_with('"') {
+                escaped.pop();
+                escaped.push_str("\\\"");
+            }
             format!("\"\"\"{escaped}\"\"\"")
         }
         _ => serde_json::to_string(value).map_err(|error| generate_error(error.to_string()))?,

@@ -160,3 +160,62 @@ fn toml_yaml_and_json_merge_concurrent_key_additions_during_open() {
     assert!(json_out.contains("    \"local_key\": \"from-local\""));
     assert!(json_out.contains("    \"remote_key\": \"from-remote\""));
 }
+
+#[test]
+fn seal_and_open_round_trip_edge_cases_verbatim_across_all_formats() {
+    let fixture = GitFixture::new();
+    fixture.write_manifest(&[
+        ("edge.env", "dotenv"),
+        ("edge.yaml", "yaml"),
+        ("edge.toml", "toml"),
+        ("edge.json", "json"),
+    ]);
+    let dotenv_body = format!("A={CANARY}\nD=\nE=\"\"\nSINGLE='C:\\temp\\val'\n");
+    let yaml_body = format!(
+        "# TLS and special scalars\na:\n  b: |\n    line1\n    {CANARY}\n  quoted: \"l1\\nl2\"\n  flow: [1, \"l1\\nl2\"]\nquoted_single: 'single'\nhex: 0x1F\ntilde_null: ~\nsci: 1e3\noctal: 012\n"
+    );
+    let toml_body = format!(
+        "# TOML edge scalars\ncert = \"\"\"\nline1\n{CANARY}\n\"\"\"\nlimit = 1_000\nhex = 0x1f\n"
+    );
+    let json_body =
+        format!("{{\"a\": \"{CANARY}\", \"arr\": [1, 2, 3], \"accent\": \"\\u00e9\"}}\n");
+
+    let cases = [
+        ("edge.env", dotenv_body),
+        ("edge.yaml", yaml_body),
+        ("edge.toml", toml_body),
+        ("edge.json", json_body),
+    ];
+    for (path, body) in &cases {
+        fs::write(fixture.root().join(path), body).expect("write edge plaintext");
+    }
+
+    assert_success(fixture.run_gitveil(&["seal"]), "seal edge formats");
+    for (path, _) in &cases {
+        let ciphertext =
+            fs::read(fixture.root().join(format!("{path}.gitveil"))).expect("ciphertext");
+        assert!(
+            !contains(&ciphertext, CANARY.as_bytes()),
+            "{path} ciphertext must not leak canary"
+        );
+        fs::remove_file(fixture.root().join(path)).expect("remove plaintext");
+    }
+
+    assert_success(fixture.run_gitveil(&["open"]), "open edge formats");
+    for (path, expected) in &cases {
+        let restored = fs::read_to_string(fixture.root().join(path)).expect("read restored");
+        assert_eq!(
+            &restored, expected,
+            "{path} must round-trip byte-identically through seal and open"
+        );
+    }
+
+    let status = assert_success(fixture.run_gitveil(&["status"]), "status clean after open");
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    for (path, _) in &cases {
+        assert!(
+            stdout.contains(&format!("{path}: clean")),
+            "expected {path}: clean in:\n{stdout}"
+        );
+    }
+}

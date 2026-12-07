@@ -86,7 +86,7 @@ pub(crate) fn residual_layout(document: &SourceDocument) -> Layout {
             residual.set_trailing_comments(trailing_comments.clone());
             residual
         }
-        _ => layout.clone(),
+        _ => layout.without_raw_scalars(),
     }
 }
 

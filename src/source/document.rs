@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use similar::{DiffTag, TextDiff};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -224,6 +226,14 @@ impl NodePath {
         encoded
     }
 
+    /// Deterministic 128-bit hex identifier derived from `canonical_key()`,
+    /// stable across unrelated sibling additions/deletions for lossless
+    /// three-way template merging.
+    pub(crate) fn stable_token_id(&self) -> String {
+        let digest = Sha256::digest(self.canonical_key().as_bytes());
+        hex::encode(&digest[..16])
+    }
+
     /// Top-level synchronization unit key, or `"$"` when the root is not a
     /// mapping.
     pub fn top_level_unit(&self) -> &str {
@@ -278,15 +288,61 @@ impl LineEnding {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Placeholder {
     token: String,
     path: NodePath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_scalar: Option<Scalar>,
+}
+
+impl fmt::Debug for Placeholder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Placeholder")
+            .field("token", &self.token)
+            .field("path", &self.path)
+            .field(
+                "raw_source",
+                &self.raw_source.as_ref().map(|_| "<redacted>"),
+            )
+            .field("original_scalar", &self.original_scalar)
+            .finish()
+    }
+}
+
+impl Drop for Placeholder {
+    fn drop(&mut self) {
+        if let Some(raw) = &mut self.raw_source {
+            raw.zeroize();
+        }
+    }
 }
 
 impl Placeholder {
     pub(crate) fn new(token: String, path: NodePath) -> Self {
-        Self { token, path }
+        Self {
+            token,
+            path,
+            raw_source: None,
+            original_scalar: None,
+        }
+    }
+
+    pub(crate) fn with_raw(
+        token: String,
+        path: NodePath,
+        raw_source: String,
+        original_scalar: Scalar,
+    ) -> Self {
+        Self {
+            token,
+            path,
+            raw_source: Some(raw_source),
+            original_scalar: Some(original_scalar),
+        }
     }
 
     pub(crate) fn token(&self) -> &str {
@@ -295,6 +351,38 @@ impl Placeholder {
 
     pub(crate) fn path(&self) -> &NodePath {
         &self.path
+    }
+
+    pub(crate) fn raw_source(&self) -> Option<&str> {
+        self.raw_source.as_deref()
+    }
+
+    pub(crate) fn original_scalar(&self) -> Option<&Scalar> {
+        self.original_scalar.as_ref()
+    }
+
+    pub(crate) fn set_raw(&mut self, raw_source: Option<String>, original_scalar: Option<Scalar>) {
+        self.raw_source = raw_source;
+        self.original_scalar = original_scalar;
+    }
+
+    /// Returns the original source literal when the semantic scalar at this
+    /// path has not changed since parsing.
+    pub(crate) fn preserved_raw(&self, current: &Scalar) -> Option<&str> {
+        if self.original_scalar.as_ref() == Some(current) {
+            self.raw_source.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn without_raw(&self) -> Self {
+        Self {
+            token: self.token.clone(),
+            path: self.path.clone(),
+            raw_source: None,
+            original_scalar: None,
+        }
     }
 }
 
@@ -314,6 +402,12 @@ impl fmt::Debug for Template {
     }
 }
 
+impl Drop for Template {
+    fn drop(&mut self) {
+        self.body.zeroize();
+    }
+}
+
 impl Template {
     pub(crate) fn new(body: String, placeholders: Vec<Placeholder>) -> Self {
         Self { body, placeholders }
@@ -325,6 +419,21 @@ impl Template {
 
     pub(crate) fn placeholders(&self) -> &[Placeholder] {
         &self.placeholders
+    }
+
+    pub(crate) fn placeholders_mut(&mut self) -> &mut [Placeholder] {
+        &mut self.placeholders
+    }
+
+    pub(crate) fn without_raw(&self) -> Self {
+        Self {
+            body: self.body.clone(),
+            placeholders: self
+                .placeholders
+                .iter()
+                .map(Placeholder::without_raw)
+                .collect(),
+        }
     }
 }
 
@@ -381,6 +490,10 @@ pub enum FormatLayout {
     },
     Json {
         indent: JsonIndent,
+        #[serde(default)]
+        colon_space: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<Template>,
     },
     Yaml {
         template: Option<Template>,
@@ -401,9 +514,15 @@ impl fmt::Debug for FormatLayout {
                 .field("entries", entries)
                 .field("trailing_comment_count", &trailing_comments.len())
                 .finish(),
-            Self::Json { indent } => formatter
+            Self::Json {
+                indent,
+                colon_space,
+                template,
+            } => formatter
                 .debug_struct("Json")
                 .field("indent", indent)
+                .field("colon_space", colon_space)
+                .field("template", template)
                 .finish(),
             Self::Yaml { template } => formatter
                 .debug_struct("Yaml")
@@ -454,8 +573,9 @@ impl Drop for Layout {
                     }
                 }
             }
-            FormatLayout::Json { .. } => {}
-            FormatLayout::Yaml { template } | FormatLayout::Toml { template } => {
+            FormatLayout::Json { template, .. }
+            | FormatLayout::Yaml { template }
+            | FormatLayout::Toml { template } => {
                 if let Some(template) = template {
                     template.body.zeroize();
                 }
@@ -481,6 +601,8 @@ impl Layout {
             },
             SourceFormat::Json => FormatLayout::Json {
                 indent: JsonIndent::default(),
+                colon_space: false,
+                template: None,
             },
             SourceFormat::Yaml => FormatLayout::Yaml { template: None },
             SourceFormat::Toml => FormatLayout::Toml { template: None },
@@ -488,6 +610,41 @@ impl Layout {
         Self {
             line_ending,
             trailing_newline,
+            format,
+        }
+    }
+
+    /// Returns a copy stripped of per-leaf raw scalar literals so baseline
+    /// layout digests and structural comparisons do not treat pure value edits
+    /// as layout changes.
+    pub(crate) fn without_raw_scalars(&self) -> Self {
+        let format = match &self.format {
+            FormatLayout::Dotenv {
+                entries,
+                trailing_comments,
+            } => FormatLayout::Dotenv {
+                entries: entries.clone(),
+                trailing_comments: trailing_comments.clone(),
+            },
+            FormatLayout::Json {
+                indent,
+                colon_space,
+                template,
+            } => FormatLayout::Json {
+                indent: *indent,
+                colon_space: *colon_space,
+                template: template.as_ref().map(Template::without_raw),
+            },
+            FormatLayout::Yaml { template } => FormatLayout::Yaml {
+                template: template.as_ref().map(Template::without_raw),
+            },
+            FormatLayout::Toml { template } => FormatLayout::Toml {
+                template: template.as_ref().map(Template::without_raw),
+            },
+        };
+        Self {
+            line_ending: self.line_ending,
+            trailing_newline: self.trailing_newline,
             format,
         }
     }
@@ -544,31 +701,57 @@ impl Layout {
     }
 
     pub(crate) fn set_json_indent(&mut self, new_indent: JsonIndent) {
-        if let FormatLayout::Json { indent } = &mut self.format {
+        if let FormatLayout::Json { indent, .. } = &mut self.format {
             *indent = new_indent;
         }
     }
 
     pub(crate) fn json_indent(&self) -> JsonIndent {
         match self.format {
-            FormatLayout::Json { indent } => indent,
+            FormatLayout::Json { indent, .. } => indent,
             _ => JsonIndent::default(),
+        }
+    }
+
+    pub(crate) fn set_json_colon_space(&mut self, enabled: bool) {
+        if let FormatLayout::Json { colon_space, .. } = &mut self.format {
+            *colon_space = enabled;
+        }
+    }
+
+    pub(crate) fn json_colon_space(&self) -> bool {
+        match self.format {
+            FormatLayout::Json { colon_space, .. } => colon_space,
+            _ => false,
         }
     }
 
     pub(crate) fn set_template(&mut self, new_template: Template) {
         match &mut self.format {
-            FormatLayout::Yaml { template } | FormatLayout::Toml { template } => {
+            FormatLayout::Json { template, .. }
+            | FormatLayout::Yaml { template }
+            | FormatLayout::Toml { template } => {
                 *template = Some(new_template);
             }
-            _ => {}
+            FormatLayout::Dotenv { .. } => {}
         }
     }
 
     pub(crate) fn template(&self) -> Option<&Template> {
         match &self.format {
-            FormatLayout::Yaml { template } | FormatLayout::Toml { template } => template.as_ref(),
-            _ => None,
+            FormatLayout::Json { template, .. }
+            | FormatLayout::Yaml { template }
+            | FormatLayout::Toml { template } => template.as_ref(),
+            FormatLayout::Dotenv { .. } => None,
+        }
+    }
+
+    pub(crate) fn template_mut(&mut self) -> Option<&mut Template> {
+        match &mut self.format {
+            FormatLayout::Json { template, .. }
+            | FormatLayout::Yaml { template }
+            | FormatLayout::Toml { template } => template.as_mut(),
+            FormatLayout::Dotenv { .. } => None,
         }
     }
 
@@ -607,11 +790,30 @@ impl Layout {
                 trailing_comments: merge_field(base_trailing, our_trailing, their_trailing)?,
             },
             (
-                FormatLayout::Json { indent: base_i },
-                FormatLayout::Json { indent: our_i },
-                FormatLayout::Json { indent: their_i },
+                FormatLayout::Json {
+                    indent: base_i,
+                    colon_space: base_cs,
+                    template: base_t,
+                },
+                FormatLayout::Json {
+                    indent: our_i,
+                    colon_space: our_cs,
+                    template: our_t,
+                },
+                FormatLayout::Json {
+                    indent: their_i,
+                    colon_space: their_cs,
+                    template: their_t,
+                },
             ) => FormatLayout::Json {
                 indent: merge_field(base_i, our_i, their_i)?,
+                colon_space: merge_field(base_cs, our_cs, their_cs)?,
+                // JSON carries no comments; if both sides structurally altered
+                // the text in overlapping lines, drop the template and let the
+                // formatter render the merged tree with preserved indent/spacing.
+                template: merge_template(base_t.as_ref(), our_t.as_ref(), their_t.as_ref())
+                    .ok()
+                    .flatten(),
             },
             (
                 FormatLayout::Yaml { template: base_t },
@@ -673,30 +875,112 @@ fn merge_template(
     let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
         return Err(());
     };
-    if base.placeholders == ours.placeholders && base.placeholders == theirs.placeholders {
-        let body = merge_text_lines(&base.body, &ours.body, &theirs.body).ok_or(())?;
-        return Ok(Some(Template::new(body, base.placeholders.clone())));
+    let body = if ours.body == theirs.body {
+        ours.body.clone()
+    } else if ours.body == base.body {
+        theirs.body.clone()
+    } else if theirs.body == base.body {
+        ours.body.clone()
+    } else {
+        merge_text_lines(&base.body, &ours.body, &theirs.body).ok_or(())?
+    };
+    let placeholders = merge_placeholders(
+        &body,
+        &base.placeholders,
+        &ours.placeholders,
+        &theirs.placeholders,
+    );
+    Ok(Some(Template::new(body, placeholders)))
+}
+
+fn merge_placeholders(
+    merged_body: &str,
+    base: &[Placeholder],
+    ours: &[Placeholder],
+    theirs: &[Placeholder],
+) -> Vec<Placeholder> {
+    let base_map: BTreeMap<String, &Placeholder> = base
+        .iter()
+        .map(|entry| (entry.path().canonical_key(), entry))
+        .collect();
+    let ours_map: BTreeMap<String, &Placeholder> = ours
+        .iter()
+        .map(|entry| (entry.path().canonical_key(), entry))
+        .collect();
+    let theirs_map: BTreeMap<String, &Placeholder> = theirs
+        .iter()
+        .map(|entry| (entry.path().canonical_key(), entry))
+        .collect();
+
+    let mut ordered_keys = Vec::new();
+    for list in [ours, theirs, base] {
+        for entry in list {
+            let key = entry.path().canonical_key();
+            if !ordered_keys.contains(&key) {
+                ordered_keys.push(key);
+            }
+        }
     }
-    // Structural key additions/deletions changed placeholder slots on at least
-    // one side. Keep our CST template so the format generator can reconcile
-    // added/removed keys against the merged semantic tree while preserving
-    // existing comments and formatting.
-    Ok(Some(ours.clone()))
+
+    let mut merged = Vec::new();
+    for key in ordered_keys {
+        let base_p = base_map.get(&key).copied();
+        let our_p = ours_map.get(&key).copied();
+        let their_p = theirs_map.get(&key).copied();
+        let chosen = match (base_p, our_p, their_p) {
+            (_, Some(our), Some(their)) if our == their => our.clone(),
+            (Some(b), Some(our), Some(their)) if our == b => their.clone(),
+            (Some(b), Some(our), Some(their)) if their == b => our.clone(),
+            (_, Some(our), Some(their)) => {
+                // Both sides exist; pick the token that actually appears in the
+                // merged body and prefer the side whose raw literal changed.
+                let mut entry = if merged_body.contains(our.token()) {
+                    our.clone()
+                } else {
+                    their.clone()
+                };
+                if base_p.is_some_and(|b| b.raw_source() == our.raw_source())
+                    && merged_body.contains(their.token())
+                {
+                    entry.set_raw(
+                        their.raw_source().map(str::to_owned),
+                        their.original_scalar().cloned(),
+                    );
+                }
+                entry
+            }
+            (_, Some(our), None) => our.clone(),
+            (_, None, Some(their)) => their.clone(),
+            (Some(b), None, None) => b.clone(),
+            (None, None, None) => continue,
+        };
+        if merged_body.contains(chosen.token()) {
+            merged.push(chosen);
+        }
+    }
+    merged
 }
 
 fn merge_text_lines(base: &str, ours: &str, theirs: &str) -> Option<String> {
     let mut hunks = line_hunks(base, ours);
     for their_hunk in line_hunks(base, theirs) {
         if let Some(our_hunk) = hunks
-            .iter()
+            .iter_mut()
             .find(|hunk| line_hunks_overlap(hunk, &their_hunk))
         {
-            if our_hunk != &their_hunk {
-                return None;
+            if *our_hunk == their_hunk {
+                continue;
             }
-        } else {
-            hunks.push(their_hunk);
+            if is_pure_key_insert(our_hunk) && is_pure_key_insert(&their_hunk) {
+                if !our_hunk.replacement.ends_with('\n') {
+                    our_hunk.replacement.push('\n');
+                }
+                our_hunk.replacement.push_str(&their_hunk.replacement);
+                continue;
+            }
+            return None;
         }
+        hunks.push(their_hunk);
     }
     hunks.sort_by_key(|hunk| (hunk.start, hunk.end));
     let lines = base.split_inclusive('\n').collect::<Vec<_>>();
@@ -712,6 +996,23 @@ fn merge_text_lines(base: &str, ours: &str, theirs: &str) -> Option<String> {
     }
     merged.push_str(&lines[cursor..].concat());
     Some(merged)
+}
+
+/// Returns true only when a hunk is a pure insertion (zero replaced/deleted
+/// base lines) consisting exclusively of non-comment placeholder key-value
+/// lines (no comment additions or edits that could conflict silently).
+fn is_pure_key_insert(hunk: &LineHunk) -> bool {
+    if hunk.start != hunk.end || hunk.replacement.is_empty() {
+        return false;
+    }
+    hunk.replacement.lines().all(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.contains(" #")
+            && !trimmed.contains("\t#")
+            && (trimmed.contains("\u{001f}GV_") || trimmed.contains("__GV_"))
+    })
 }
 
 fn line_hunks(base: &str, side: &str) -> Vec<LineHunk> {
@@ -841,6 +1142,30 @@ impl SourceDocument {
 
     pub fn generate(&self) -> Result<Vec<u8>, SourceError> {
         super::generate(self)
+    }
+
+    /// Generates plaintext bytes and verifies that re-parsing them reproduces
+    /// the same semantic document (and layout for dotenv). Prevents writing
+    /// any ciphertext or plaintext that cannot round-trip cleanly.
+    pub fn render_verified(&self) -> Result<(Vec<u8>, Self), SourceError> {
+        let bytes = self.generate()?;
+        let reparsed =
+            super::parse(self.format, &bytes).map_err(|error| SourceError::Generate {
+                format: self.format,
+                reason: format!("rendered plaintext does not re-parse: {error}"),
+            })?;
+        let preserved = if self.format == SourceFormat::Dotenv {
+            reparsed.semantic_eq(self)
+        } else {
+            reparsed.data_eq(self)
+        };
+        if !preserved {
+            return Err(SourceError::Generate {
+                format: self.format,
+                reason: "rendered plaintext changed semantics".to_owned(),
+            });
+        }
+        Ok((bytes, reparsed))
     }
 }
 
