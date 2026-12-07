@@ -22,6 +22,7 @@ pub(crate) mod resolve;
 pub mod runtime;
 pub(crate) mod seal;
 pub mod semantic;
+pub(crate) mod slug;
 pub mod sops;
 pub mod source;
 pub(crate) mod status;

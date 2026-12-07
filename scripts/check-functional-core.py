@@ -11,6 +11,7 @@ PURE_FILES = [
     "src/path.rs",
     "src/profile.rs",
     "src/recipient.rs",
+    "src/slug.rs",
     "src/envelope.rs",
     "src/source/document.rs",
     "src/source/dotenv.rs",

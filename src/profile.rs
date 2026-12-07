@@ -5,6 +5,8 @@ use std::fmt;
 
 use thiserror::Error;
 
+use crate::slug::is_valid_slug;
+
 /// A validated manifest profile name.
 ///
 /// Profiles are selection labels only. They do not alter ciphertext,
@@ -14,21 +16,10 @@ pub struct ProfileName(String);
 
 impl ProfileName {
     pub(crate) const DEFAULT: &str = "default";
-    const MAX_LENGTH: usize = 64;
 
     pub fn new(value: impl Into<String>) -> Result<Self, ProfileError> {
         let value = value.into();
-        let valid = (1..=Self::MAX_LENGTH).contains(&value.len())
-            && value
-                .bytes()
-                .enumerate()
-                .all(|(index, byte)| match (index, byte) {
-                    (0, b'a'..=b'z') => true,
-                    (0, _) => false,
-                    (_, b'a'..=b'z' | b'0'..=b'9' | b'-') => true,
-                    _ => false,
-                });
-        if !valid {
+        if !is_valid_slug(&value) {
             return Err(ProfileError::InvalidName(value));
         }
         Ok(Self(value))

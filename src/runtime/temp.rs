@@ -158,25 +158,8 @@ impl RuntimeFile {
 
 impl Drop for RuntimeFile {
     fn drop(&mut self) {
-        if self.secret
-            && let Ok(metadata) = self.file.as_file().metadata()
-        {
-            let remaining = metadata.len();
-            if self.file.as_file_mut().seek(SeekFrom::Start(0)).is_ok() {
-                let zeros = [0_u8; 8192];
-                let mut written = 0_u64;
-                while written < remaining {
-                    let Ok(count) = usize::try_from((remaining - written).min(zeros.len() as u64))
-                    else {
-                        break;
-                    };
-                    if self.file.as_file_mut().write_all(&zeros[..count]).is_err() {
-                        break;
-                    }
-                    written += count as u64;
-                }
-                let _ = self.file.as_file_mut().sync_all();
-            }
+        if self.secret {
+            crate::confine::wipe_open_file(self.file.as_file_mut());
         }
     }
 }

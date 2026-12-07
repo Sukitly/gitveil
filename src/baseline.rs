@@ -81,6 +81,7 @@ impl BaselineStore {
         temporary.persist(&target).map_err(|error| {
             GitveilError::io("replace baseline record", Some(target), &error.error)
         })?;
+        crate::confine::sync_directory(&self.directory)?;
         Ok(())
     }
 
