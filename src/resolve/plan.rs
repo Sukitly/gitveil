@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
+
 use similar::{DiffTag, TextDiff};
 
 use crate::error::SecretBytes;
-use crate::semantic::{MergeResult, merge};
-use crate::source::{Layout, NodePath, SourceDocument, SourceError};
+use crate::semantic::merge_partial;
+use crate::source::{Layout, NodePath, RawScalar, SourceDocument, SourceError};
 
 pub(super) enum MergePlan {
     Merged(SourceDocument),
@@ -18,16 +20,44 @@ pub(super) fn plan_merge(
     theirs: &SourceDocument,
     marker_size: usize,
 ) -> Result<MergePlan, SourceError> {
-    let merged_root = merge(base.root(), ours.root(), theirs.root());
+    let partial = merge_partial(base.root(), ours.root(), theirs.root());
     let merged_layout = Layout::merge_three_way(base.layout(), ours.layout(), theirs.layout());
-    match (merged_root, merged_layout) {
-        (MergeResult::Merged(root), Some(layout)) => Ok(MergePlan::Merged(SourceDocument::new(
-            ours.format(),
-            root,
-            layout,
-        ))),
-        (MergeResult::Conflict(conflicts), _) => {
-            let path = conflicts
+    match (partial.conflicts.is_empty(), merged_layout) {
+        (true, Some(layout)) => {
+            let raw_scalars = merge_raw_scalars(base, ours, theirs, true);
+            Ok(MergePlan::Merged(SourceDocument::with_raw_scalars(
+                ours.format(),
+                partial.ours_merged,
+                layout,
+                raw_scalars,
+            )))
+        }
+        (false, Some(layout)) if !partial.has_root_or_order_conflict => {
+            let path = partial
+                .conflicts
+                .first()
+                .map_or_else(NodePath::root, |conflict| conflict.path().clone());
+            let ours_doc = SourceDocument::with_raw_scalars(
+                ours.format(),
+                partial.ours_merged,
+                layout.clone(),
+                merge_raw_scalars(base, ours, theirs, true),
+            );
+            let theirs_doc = SourceDocument::with_raw_scalars(
+                ours.format(),
+                partial.theirs_merged,
+                layout,
+                merge_raw_scalars(base, ours, theirs, false),
+            );
+            let document = match (ours_doc.generate(), theirs_doc.generate()) {
+                (Ok(o), Ok(t)) => build_conflict_bytes(&o, &t, marker_size),
+                _ => build_conflict(ours, theirs, marker_size)?,
+            };
+            Ok(MergePlan::Conflict { path, document })
+        }
+        (false, _) => {
+            let path = partial
+                .conflicts
                 .first()
                 .map_or_else(NodePath::root, |conflict| conflict.path().clone());
             Ok(MergePlan::Conflict {
@@ -35,11 +65,46 @@ pub(super) fn plan_merge(
                 document: build_conflict(ours, theirs, marker_size)?,
             })
         }
-        (MergeResult::Merged(_), None) => Ok(MergePlan::Conflict {
+        (true, None) => Ok(MergePlan::Conflict {
             path: NodePath::root(),
             document: build_conflict(ours, theirs, marker_size)?,
         }),
     }
+}
+
+fn merge_raw_scalars(
+    base: &SourceDocument,
+    ours: &SourceDocument,
+    theirs: &SourceDocument,
+    prefer_ours: bool,
+) -> BTreeMap<NodePath, RawScalar> {
+    let mut paths: Vec<&NodePath> = Vec::new();
+    for map in [ours.raw_scalars(), theirs.raw_scalars(), base.raw_scalars()] {
+        for path in map.keys() {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for path in paths {
+        let b = base.raw_scalars().get(path);
+        let o = ours.raw_scalars().get(path);
+        let t = theirs.raw_scalars().get(path);
+        let chosen = match (b, o, t) {
+            (_, Some(ov), Some(tv)) if ov == tv => Some(ov),
+            (Some(bv), Some(ov), Some(tv)) if ov == bv => Some(tv),
+            (Some(bv), Some(ov), Some(tv)) if tv == bv => Some(ov),
+            (_, Some(ov), Some(tv)) => Some(if prefer_ours { ov } else { tv }),
+            (_, Some(ov), None) => Some(ov),
+            (_, None, Some(tv)) => Some(tv),
+            (_, None, None) => None,
+        };
+        if let Some(raw) = chosen {
+            out.insert(path.clone(), raw.clone());
+        }
+    }
+    out
 }
 
 fn build_conflict(
@@ -49,29 +114,30 @@ fn build_conflict(
 ) -> Result<SecretBytes, SourceError> {
     let ours_bytes = SecretBytes::new(ours.generate()?);
     let theirs_bytes = SecretBytes::new(theirs.generate()?);
+    Ok(build_conflict_bytes(
+        ours_bytes.as_slice(),
+        theirs_bytes.as_slice(),
+        marker_size,
+    ))
+}
+
+fn build_conflict_bytes(ours_bytes: &[u8], theirs_bytes: &[u8], marker_size: usize) -> SecretBytes {
     let marker = "<".repeat(marker_size);
     let divider = "=".repeat(marker_size);
     let end = ">".repeat(marker_size);
 
     let (Ok(ours_str), Ok(theirs_str)) = (
-        std::str::from_utf8(ours_bytes.as_slice()),
-        std::str::from_utf8(theirs_bytes.as_slice()),
+        std::str::from_utf8(ours_bytes),
+        std::str::from_utf8(theirs_bytes),
     ) else {
-        return Ok(whole_file_conflict(
-            ours_bytes.as_slice(),
-            theirs_bytes.as_slice(),
-            &marker,
-            &divider,
-            &end,
-        ));
+        return whole_file_conflict(ours_bytes, theirs_bytes, &marker, &divider, &end);
     };
 
     let ours_lines: Vec<&str> = ours_str.split_inclusive('\n').collect();
     let theirs_lines: Vec<&str> = theirs_str.split_inclusive('\n').collect();
     let diff = TextDiff::from_lines(ours_str, theirs_str);
-    let mut output = Vec::with_capacity(
-        ours_bytes.as_slice().len() + theirs_bytes.as_slice().len() + marker.len() * 3 + 32,
-    );
+    let mut output =
+        Vec::with_capacity(ours_bytes.len() + theirs_bytes.len() + marker.len() * 3 + 32);
     for op in diff.ops() {
         match op.tag() {
             DiffTag::Equal => {
@@ -105,7 +171,7 @@ fn build_conflict(
             }
         }
     }
-    Ok(SecretBytes::new(output))
+    SecretBytes::new(output)
 }
 
 fn whole_file_conflict(
@@ -208,5 +274,23 @@ mod tests {
         assert!(text.starts_with("<<< ours\n"));
         assert!(text.contains("\n===\n"));
         assert!(text.ends_with(">>> theirs\n"));
+    }
+
+    #[test]
+    fn partial_conflict_auto_merges_non_conflicting_keys_outside_markers() {
+        let base = document(b"A=1\nB=1\n");
+        let ours = document(b"A=ours\nB=1\nC=ours-only\n");
+        let theirs = document(b"A=theirs\nB=theirs-only\n");
+        let MergePlan::Conflict { path, document } =
+            plan_merge(&base, &ours, &theirs, 7).expect("merge plan")
+        else {
+            panic!("A should conflict");
+        };
+        assert_eq!(path.to_string(), "A");
+        let text = String::from_utf8(document.copy_out()).expect("UTF-8");
+        assert_eq!(
+            text,
+            "<<<<<<< ours\nA=ours\n=======\nA=theirs\n>>>>>>> theirs\nB=theirs-only\nC=ours-only\n"
+        );
     }
 }

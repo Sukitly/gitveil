@@ -29,7 +29,7 @@ use crate::envelope::{
 };
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy};
-use crate::source::{Layout, Node, NodePath, SourceDocument};
+use crate::source::{Layout, Node, NodePath, RawScalar, SourceDocument};
 
 const DATA_KEY_BYTES: usize = 32;
 const WRAPPED_PAYLOAD_BYTES: usize = 1 + DATA_KEY_BYTES + 32;
@@ -94,6 +94,7 @@ pub fn encrypt_new(document: &SourceDocument, policy: &AgeRecipientPolicy) -> Re
         document.format(),
         document.root(),
         &NodePath::root(),
+        document.raw_scalars(),
         None,
     )?;
     let layout = encrypt_layout(&cipher, document.format(), document.layout())?;
@@ -128,9 +129,16 @@ pub fn decrypt(
     verify_mac(&subkeys.mac_key, &envelope)?;
 
     let cipher = XChaCha20Poly1305::new((&subkeys.leaf_key).into());
-    let root = decrypt_node(&cipher, expected_format, envelope.data(), &NodePath::root())?;
+    let mut raw_scalars = BTreeMap::new();
+    let root = decrypt_node(
+        &cipher,
+        expected_format,
+        envelope.data(),
+        &NodePath::root(),
+        &mut raw_scalars,
+    )?;
     let layout = decrypt_layout(&cipher, expected_format, envelope.layout_ciphertext())?;
-    let document = SourceDocument::new(expected_format, root, layout);
+    let document = SourceDocument::with_raw_scalars(expected_format, root, layout, raw_scalars);
     Ok((document, dek, envelope))
 }
 
@@ -168,6 +176,7 @@ pub fn edit_existing(
         desired.format(),
         desired.root(),
         &NodePath::root(),
+        desired.raw_scalars(),
         Some(&reuse),
     )?;
     let layout = if desired.layout() == existing_doc.layout() {
@@ -246,6 +255,7 @@ fn encrypt_node(
     format: SourceFormat,
     node: &Node,
     path: &NodePath,
+    raw_scalars: &BTreeMap<NodePath, RawScalar>,
     existing: Option<&ExistingState<'_>>,
 ) -> Result<EncryptedNode> {
     match node {
@@ -255,7 +265,7 @@ fn encrypt_node(
                 let child_path = path.child_key(key);
                 out.insert(
                     key.clone(),
-                    encrypt_node(cipher, format, value, &child_path, existing)?,
+                    encrypt_node(cipher, format, value, &child_path, raw_scalars, existing)?,
                 );
             }
             Ok(EncryptedNode::Mapping(out))
@@ -264,11 +274,21 @@ fn encrypt_node(
             let mut out = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
                 let child_path = path.child_index(index);
-                out.push(encrypt_node(cipher, format, item, &child_path, existing)?);
+                out.push(encrypt_node(
+                    cipher,
+                    format,
+                    item,
+                    &child_path,
+                    raw_scalars,
+                    existing,
+                )?);
             }
             Ok(EncryptedNode::Sequence(out))
         }
         Node::Scalar(scalar) => {
+            let desired_raw = raw_scalars
+                .get(path)
+                .and_then(|entry| entry.preserved_raw(scalar));
             if let Some(state) = existing
                 && state
                     .doc
@@ -276,17 +296,20 @@ fn encrypt_node(
                     .at_path(path)
                     .and_then(Node::scalar)
                     .is_some_and(|prev| prev == scalar)
+                && state.doc.preserved_raw(path, scalar) == desired_raw
                 && let Some(token) = state.leaves.get(&path.canonical_key())
             {
                 return Ok(EncryptedNode::Leaf(token.clone()));
             }
-            let mut plaintext = encode_scalar(scalar);
+            let plaintext = encode_scalar(scalar, desired_raw)
+                .map_err(|error| GitveilError::new(ErrorCategory::Integrity, error.to_string()))?;
             let aad = leaf_aad(format, path);
-            let token = encrypt_aead(cipher, &plaintext, &aad);
-            plaintext.zeroize();
-            Ok(EncryptedNode::Leaf(token?))
+            let token = encrypt_aead(cipher, &plaintext, &aad)?;
+            Ok(EncryptedNode::Leaf(token))
         }
-        Node::Tagged { value, .. } => encrypt_node(cipher, format, value, path, existing),
+        Node::Tagged { value, .. } => {
+            encrypt_node(cipher, format, value, path, raw_scalars, existing)
+        }
     }
 }
 
@@ -295,6 +318,7 @@ fn decrypt_node(
     format: SourceFormat,
     node: &EncryptedNode,
     path: &NodePath,
+    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
 ) -> Result<Node> {
     match node {
         EncryptedNode::Mapping(entries) => {
@@ -303,7 +327,7 @@ fn decrypt_node(
                 let child_path = path.child_key(key);
                 out.insert(
                     key.clone(),
-                    decrypt_node(cipher, format, value, &child_path)?,
+                    decrypt_node(cipher, format, value, &child_path, raw_scalars)?,
                 );
             }
             Ok(Node::Mapping(out))
@@ -312,17 +336,27 @@ fn decrypt_node(
             let mut out = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
                 let child_path = path.child_index(index);
-                out.push(decrypt_node(cipher, format, item, &child_path)?);
+                out.push(decrypt_node(
+                    cipher,
+                    format,
+                    item,
+                    &child_path,
+                    raw_scalars,
+                )?);
             }
             Ok(Node::Sequence(out))
         }
         EncryptedNode::Leaf(token) => {
             let aad = leaf_aad(format, path);
             let mut plaintext = decrypt_aead(cipher, token, &aad)?;
-            let scalar = decode_scalar(&plaintext)
+            let decoded = decode_scalar(&plaintext)
                 .map_err(|_| GitveilError::new(ErrorCategory::Integrity, "invalid leaf payload"));
             plaintext.zeroize();
-            Ok(Node::Scalar(scalar?))
+            let (scalar, raw_source) = decoded?;
+            if let Some(raw_text) = raw_source {
+                raw_scalars.insert(path.clone(), RawScalar::new(raw_text, scalar.clone()));
+            }
+            Ok(Node::Scalar(scalar))
         }
     }
 }
@@ -638,7 +672,7 @@ mod tests {
 
     #[test]
     fn leaf_bucket_padding_hides_short_scalar_types_and_exact_lengths() {
-        let (_id, recipient) = keypair();
+        let (id, recipient) = keypair();
         let doc = parse(
             SourceFormat::Json,
             b"{\"empty\":\"\",\"flag\":true,\"nothing\":null,\"short\":\"abc\",\"num\":42}\n",
@@ -652,5 +686,23 @@ mod tests {
             lengths.iter().all(|&len| len == lengths[0]),
             "short scalars of different types must pad to identical ciphertext lengths: {lengths:?}"
         );
+
+        // Editing a value's length must never alter the layout ciphertext or
+        // leak value lengths through the layout blob.
+        let edited = parse(
+            SourceFormat::Json,
+            b"{\"empty\":\"\",\"flag\":true,\"nothing\":null,\"short\":\"0123456789abcdef0123456789abcdef\",\"num\":42}\n",
+        )
+        .expect("edited doc");
+        let ct2 = edit_existing(&ct, &edited, &[id]).expect("edit");
+        let env2 = CiphertextEnvelope::parse(&ct2, SourceFormat::Json).expect("env2");
+        assert_eq!(
+            env.layout_ciphertext(),
+            env2.layout_ciphertext(),
+            "pure value edit must preserve the encrypted layout token byte-for-byte"
+        );
+        for key in ["$/k:empty", "$/k:flag", "$/k:nothing", "$/k:num"] {
+            assert_eq!(env.leaf_ciphertexts()[key], env2.leaf_ciphertexts()[key]);
+        }
     }
 }

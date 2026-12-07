@@ -7,7 +7,7 @@ mod yaml;
 
 pub use document::{
     DotenvLayout, FormatLayout, JsonIndent, Layout, LineEnding, Node, NodePath, PathSegment,
-    Placeholder, QuoteStyle, Scalar, SourceDocument, SourceError, Template,
+    Placeholder, QuoteStyle, RawScalar, Scalar, SourceDocument, SourceError, Template,
 };
 
 use crate::config::SourceFormat;

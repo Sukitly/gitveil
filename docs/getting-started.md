@@ -86,10 +86,10 @@ gitveil verify && printf '%s\n' 'History verification passed.'
 Existing repositories sealed with Gitveil 0.1/0.2 (SOPS + X25519) must be opened with the 0.2.0 binary before upgrading, because Gitveil 1.0 removes SOPS and legacy X25519 decryption completely:
 
 1. Run 0.2.0 `gitveil open` in each repository so every managed plaintext file is present locally.
-2. Upgrade to Gitveil 1.0 and run `gitveil identity generate` to create a post-quantum identity (`AGE-SECRET-KEY-PQ-1...`).
+2. Every team member upgrades to Gitveil 1.0, runs `gitveil identity generate` to create a post-quantum identity (`AGE-SECRET-KEY-PQ-1...`), and shares their `age1pq1...` public recipient (`gitveil identity recipients`).
 3. Remove the old `.gitveilrc.json`, old `*.gitveil` files, and `.git/gitveil/` baseline cache (keep the decrypted plaintext files).
-4. Run `gitveil init --from-identity`, register paths with `gitveil add`, and run `gitveil seal`.
-5. Commit `.gitveilrc.json`, `.gitignore`, and the new `*.gitveil` files. `gitveil verify` automatically ignores historical v1 SOPS ciphertext blobs without treating them as plaintext leaks.
+4. Initialize with the team's recipients (`gitveil init --recipient-file <recipients.txt>`, or `gitveil init --from-identity` followed by `gitveil recipient add <age1pq1...>`), register paths with `gitveil add`, and run `gitveil seal`.
+5. Commit and push `.gitveilrc.json`, `.gitignore`, and the new `*.gitveil` files so teammates can pull and run `gitveil open`. `gitveil verify` automatically ignores historical fully-encrypted v1 SOPS ciphertext blobs without treating them as plaintext leaks.
 
 ## Executable quickstart
 

@@ -201,10 +201,10 @@ Gitveil 1.0 uses the pure-Rust post-quantum v2 envelope format and manifest vers
 
 1. **Before upgrading the `gitveil` binary**, run your existing 0.2.0 `gitveil open` in every repository so all managed plaintext files are materialized locally and up to date.
 2. Note the managed paths, formats, profiles, and policies from your old `.gitveilrc.json`.
-3. Install Gitveil 1.0 and generate a post-quantum identity (`gitveil identity generate`).
+3. Every team member installs Gitveil 1.0, generates a post-quantum identity (`gitveil identity generate`), and shares their public recipient (`gitveil identity recipients` → `age1pq1...`).
 4. Remove the legacy `.gitveilrc.json`, old `*.gitveil` ciphertext files, and `.git/gitveil/` baseline directory while keeping the decrypted plaintext files intact.
-5. Re-initialize with `gitveil init --from-identity`, re-register files with `gitveil add`, and seal fresh v2 envelopes with `gitveil seal`.
-6. Commit and push the new `.gitveilrc.json`, `.gitignore`, and `*.gitveil` files. `gitveil verify` recognizes historical v1 SOPS ciphertext blobs read-only so history scans continue to pass after upgrade (and you can also scope scans with `gitveil verify --range <migration-commit>..HEAD`).
+5. Re-initialize with all team recipients (`gitveil init --recipient-file <recipients.txt>`, or `gitveil init --from-identity` followed by `gitveil recipient add <age1pq1...>`), re-register files with `gitveil add`, and seal fresh v2 envelopes with `gitveil seal`.
+6. Commit and push the new `.gitveilrc.json`, `.gitignore`, and `*.gitveil` files so teammates can pull and run `gitveil open`. `gitveil verify` recognizes historical v1 SOPS ciphertext blobs read-only so history scans continue to pass after upgrade (and you can also scope scans with `gitveil verify --range <migration-commit>..HEAD`).
 
 ## Development
 

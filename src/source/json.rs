@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 
 use serde::Serialize;
@@ -6,7 +7,7 @@ use serde_json::ser::{CompactFormatter, Formatter, PrettyFormatter, Serializer};
 
 use super::strict::NodeSeed;
 use super::{
-    JsonIndent, Layout, LineEnding, Node, NodePath, Placeholder, Scalar, SourceDocument,
+    JsonIndent, Layout, LineEnding, Node, NodePath, Placeholder, RawScalar, Scalar, SourceDocument,
     SourceError, Template,
 };
 use crate::config::SourceFormat;
@@ -31,17 +32,24 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
     let indent = detect_indent(input);
     layout.set_json_indent(indent);
     layout.set_json_colon_space(detect_compact_colon_space(input, indent));
-    if let Some(template) = build_json_template(input, &root) {
+    let mut raw_scalars = BTreeMap::new();
+    if let Some((template, scalars)) = build_json_template(input, &root) {
         layout.set_template(template);
+        raw_scalars = scalars;
     }
-    Ok(SourceDocument::new(SourceFormat::Json, root, layout))
+    Ok(SourceDocument::with_raw_scalars(
+        SourceFormat::Json,
+        root,
+        layout,
+        raw_scalars,
+    ))
 }
 
 pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError> {
     if let Some(template) = document.layout().template()
         && template_matches_structure(template, document.root())
     {
-        let output = substitute_single_pass(template, document.root())?;
+        let output = substitute_single_pass(template, document.root(), document.raw_scalars())?;
         return Ok(document.layout().line_ending().apply(&output).into_bytes());
     }
 
@@ -99,7 +107,11 @@ fn count_leaves(node: &Node, count: &mut usize) {
     }
 }
 
-fn substitute_single_pass(template: &Template, root: &Node) -> Result<String, SourceError> {
+fn substitute_single_pass(
+    template: &Template,
+    root: &Node,
+    raw_scalars: &BTreeMap<NodePath, RawScalar>,
+) -> Result<String, SourceError> {
     let body = template.body();
     let mut spans = Vec::with_capacity(template.placeholders().len());
     for placeholder in template.placeholders() {
@@ -113,7 +125,10 @@ fn substitute_single_pass(template: &Template, root: &Node) -> Result<String, So
         let Some(scalar) = node.scalar() else {
             return Err(SourceError::LayoutMismatch(placeholder.path().clone()));
         };
-        let replacement = if let Some(raw) = placeholder.preserved_raw(scalar) {
+        let replacement = if let Some(raw) = raw_scalars
+            .get(placeholder.path())
+            .and_then(|entry| entry.preserved_raw(scalar))
+        {
             raw.to_owned()
         } else {
             let value = to_value(node)?;
@@ -150,7 +165,10 @@ struct JsonReplacement {
     raw_source: String,
 }
 
-fn build_json_template(input: &str, root: &Node) -> Option<Template> {
+fn build_json_template(
+    input: &str,
+    root: &Node,
+) -> Option<(Template, BTreeMap<NodePath, RawScalar>)> {
     let normalized = input.replace("\r\n", "\n");
     let mut scanner = JsonScanner::new(&normalized);
     let mut replacements = Vec::new();
@@ -165,21 +183,18 @@ fn build_json_template(input: &str, root: &Node) -> Option<Template> {
         body.replace_range(replacement.start..replacement.end, &replacement.token);
     }
     replacements.reverse();
-    let placeholders = replacements
-        .into_iter()
-        .map(
-            |replacement| match root.at_path(&replacement.path).and_then(Node::scalar) {
-                Some(scalar) => Placeholder::with_raw(
-                    replacement.token,
-                    replacement.path,
-                    replacement.raw_source,
-                    scalar.clone(),
-                ),
-                None => Placeholder::new(replacement.token, replacement.path),
-            },
-        )
-        .collect();
-    Some(Template::new(body, placeholders))
+    let mut placeholders = Vec::with_capacity(replacements.len());
+    let mut raw_scalars = BTreeMap::new();
+    for replacement in replacements {
+        if let Some(scalar) = root.at_path(&replacement.path).and_then(Node::scalar) {
+            raw_scalars.insert(
+                replacement.path.clone(),
+                RawScalar::new(replacement.raw_source, scalar.clone()),
+            );
+        }
+        placeholders.push(Placeholder::new(replacement.token, replacement.path));
+    }
+    Some((Template::new(body, placeholders), raw_scalars))
 }
 
 struct JsonScanner<'a> {

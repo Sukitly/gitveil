@@ -218,4 +218,42 @@ fn seal_and_open_round_trip_edge_cases_verbatim_across_all_formats() {
             "expected {path}: clean in:\n{stdout}"
         );
     }
+
+    // Pure value edits must not trigger `~ layout` in `gitveil diff` and must
+    // preserve the encrypted layout token byte-for-byte.
+    let before_yaml_cipher: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.root().join("edge.yaml.gitveil")).expect("read yaml cipher"),
+    )
+    .expect("parse yaml cipher");
+    let before_layout = before_yaml_cipher["layout"]
+        .as_str()
+        .expect("layout token")
+        .to_owned();
+    let updated_yaml = cases[1]
+        .1
+        .replace("'single'", "'0123456789abcdef0123456789abcdef'");
+    fs::write(fixture.root().join("edge.yaml"), &updated_yaml).expect("edit yaml value");
+
+    let diff_out = fixture.run_gitveil(&["diff", "edge.yaml"]);
+    assert_eq!(diff_out.status.code(), Some(1), "diff exits 1 on changes");
+    let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(
+        diff_text.contains("~ quoted"),
+        "expected ~ quoted in diff:\n{diff_text}"
+    );
+    assert!(
+        !diff_text.contains("~ layout"),
+        "pure value edit must not report layout drift:\n{diff_text}"
+    );
+
+    assert_success(fixture.run_gitveil(&["seal", "edge.yaml"]), "reseal yaml");
+    let after_yaml_cipher: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.root().join("edge.yaml.gitveil")).expect("read resealed yaml cipher"),
+    )
+    .expect("parse resealed yaml cipher");
+    assert_eq!(
+        after_yaml_cipher["layout"].as_str(),
+        Some(before_layout.as_str()),
+        "pure value edit must keep the encrypted layout token byte-for-byte identical"
+    );
 }

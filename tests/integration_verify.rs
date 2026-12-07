@@ -173,3 +173,35 @@ sops_version=3.12.2
         String::from_utf8_lossy(&verified.stderr)
     );
 }
+
+#[test]
+fn legacy_v1_sops_blob_with_unencrypted_plaintext_leaf_is_still_flagged() {
+    let fixture = GitFixture::new();
+    fixture.initialize();
+
+    // Partially encrypted SOPS-like blob containing an unencrypted leaf (e.g.
+    // from `unencrypted_suffix` or a spoofed wrapper) must fail closed.
+    let partial_sops = "\
+SECRET=ENC[AES256_GCM,data:Zm9v,iv:YmFy,tag:YmF6,type:str]
+LEAKED_UNENCRYPTED=plain-secret-value
+sops_lastmodified=2025-01-01T00:00:00Z
+sops_mac=ENC[AES256_GCM,data:bWFj,iv:aXY=,tag:dGFn,type:str]
+sops_version=3.9.4
+";
+    fs::write(fixture.root().join("secret.env.gitveil"), partial_sops).expect("write partial sops");
+    assert_success(
+        fixture.run_git(&["add", "-f", "secret.env.gitveil"]),
+        "stage partial sops",
+    );
+    assert_success(
+        fixture.run_git(&["commit", "-qm", "partial sops with plaintext"]),
+        "commit partial sops",
+    );
+
+    let verified = fixture.run_gitveil(&["verify"]);
+    assert_eq!(
+        verified.status.code(),
+        Some(3),
+        "partially encrypted SOPS blob with plaintext leaf must fail verify"
+    );
+}

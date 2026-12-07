@@ -30,8 +30,10 @@ pub(crate) enum PairDataStatus {
     /// No baseline and identical key sets: value drift is not observable
     /// without a key.
     Unknown,
-    /// Merge conflict markers or an unmerged index entry.
+    /// Merge conflict markers in the ciphertext or an unmerged index entry.
     Conflicted,
+    /// Conflict markers were written to the plaintext awaiting manual edits and `seal`.
+    PlaintextConflicted(ManagedPath),
     /// Conflict was resolved in the working tree; the index still awaits `git add`.
     ResolvedPendingAdd(ManagedPath),
     PlaintextMissing,
@@ -73,6 +75,10 @@ impl fmt::Display for PairDataStatus {
             ),
             Self::Unknown => formatter.write_str("no baseline; run gitveil open to establish one"),
             Self::Conflicted => formatter.write_str("merge conflict; run gitveil resolve"),
+            Self::PlaintextConflicted(plain_path) => write!(
+                formatter,
+                "conflict markers in plaintext; edit {plain_path} and run gitveil seal {plain_path}"
+            ),
             Self::ResolvedPendingAdd(cipher_path) => {
                 write!(formatter, "resolved; run git add {cipher_path}")
             }
@@ -115,7 +121,9 @@ impl PairStatus {
     pub(crate) const fn is_bad(&self) -> bool {
         matches!(
             self.data,
-            PairDataStatus::Conflicted | PairDataStatus::Corrupt(_)
+            PairDataStatus::Conflicted
+                | PairDataStatus::PlaintextConflicted(_)
+                | PairDataStatus::Corrupt(_)
         )
     }
 }
@@ -245,7 +253,10 @@ fn status_entry(
     let local = match parse(entry.format(), &plaintext) {
         Ok(document) => document,
         Err(SourceError::ConflictMarkers { .. }) => {
-            return Ok(PairStatus::new(PairDataStatus::Conflicted, recipients));
+            return Ok(PairStatus::new(
+                PairDataStatus::PlaintextConflicted(entry.path().clone()),
+                recipients,
+            ));
         }
         Err(error) => {
             if index_conflicted {

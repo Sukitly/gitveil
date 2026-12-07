@@ -175,14 +175,14 @@ impl Node {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum PathSegment {
     Key(String),
     Index(usize),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodePath(Vec<PathSegment>);
 
 impl NodePath {
@@ -288,61 +288,64 @@ impl LineEnding {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Placeholder {
-    token: String,
-    path: NodePath,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    raw_source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    original_scalar: Option<Scalar>,
+/// In-memory original source representation for a single scalar leaf, kept
+/// alongside the encrypted leaf payload (never inside the serialized `Layout`)
+/// so unchanged values preserve exact literal formatting without leaking value
+/// lengths through the layout blob.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RawScalar {
+    raw_source: String,
+    original_scalar: Scalar,
 }
 
-impl fmt::Debug for Placeholder {
+impl fmt::Debug for RawScalar {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Placeholder")
-            .field("token", &self.token)
-            .field("path", &self.path)
-            .field(
-                "raw_source",
-                &self.raw_source.as_ref().map(|_| "<redacted>"),
-            )
+            .debug_struct("RawScalar")
+            .field("raw_source", &"<redacted>")
             .field("original_scalar", &self.original_scalar)
             .finish()
     }
 }
 
-impl Drop for Placeholder {
+impl Drop for RawScalar {
     fn drop(&mut self) {
-        if let Some(raw) = &mut self.raw_source {
-            raw.zeroize();
+        self.raw_source.zeroize();
+    }
+}
+
+impl RawScalar {
+    pub(crate) fn new(raw_source: String, original_scalar: Scalar) -> Self {
+        Self {
+            raw_source,
+            original_scalar,
+        }
+    }
+
+    pub(crate) fn raw_source(&self) -> &str {
+        &self.raw_source
+    }
+
+    /// Returns the original source literal when the semantic scalar at this
+    /// path has not changed since parsing or decrypting.
+    pub(crate) fn preserved_raw(&self, current: &Scalar) -> Option<&str> {
+        if &self.original_scalar == current {
+            Some(&self.raw_source)
+        } else {
+            None
         }
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placeholder {
+    token: String,
+    path: NodePath,
+}
+
 impl Placeholder {
     pub(crate) fn new(token: String, path: NodePath) -> Self {
-        Self {
-            token,
-            path,
-            raw_source: None,
-            original_scalar: None,
-        }
-    }
-
-    pub(crate) fn with_raw(
-        token: String,
-        path: NodePath,
-        raw_source: String,
-        original_scalar: Scalar,
-    ) -> Self {
-        Self {
-            token,
-            path,
-            raw_source: Some(raw_source),
-            original_scalar: Some(original_scalar),
-        }
+        Self { token, path }
     }
 
     pub(crate) fn token(&self) -> &str {
@@ -351,38 +354,6 @@ impl Placeholder {
 
     pub(crate) fn path(&self) -> &NodePath {
         &self.path
-    }
-
-    pub(crate) fn raw_source(&self) -> Option<&str> {
-        self.raw_source.as_deref()
-    }
-
-    pub(crate) fn original_scalar(&self) -> Option<&Scalar> {
-        self.original_scalar.as_ref()
-    }
-
-    pub(crate) fn set_raw(&mut self, raw_source: Option<String>, original_scalar: Option<Scalar>) {
-        self.raw_source = raw_source;
-        self.original_scalar = original_scalar;
-    }
-
-    /// Returns the original source literal when the semantic scalar at this
-    /// path has not changed since parsing.
-    pub(crate) fn preserved_raw(&self, current: &Scalar) -> Option<&str> {
-        if self.original_scalar.as_ref() == Some(current) {
-            self.raw_source.as_deref()
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn without_raw(&self) -> Self {
-        Self {
-            token: self.token.clone(),
-            path: self.path.clone(),
-            raw_source: None,
-            original_scalar: None,
-        }
     }
 }
 
@@ -419,21 +390,6 @@ impl Template {
 
     pub(crate) fn placeholders(&self) -> &[Placeholder] {
         &self.placeholders
-    }
-
-    pub(crate) fn placeholders_mut(&mut self) -> &mut [Placeholder] {
-        &mut self.placeholders
-    }
-
-    pub(crate) fn without_raw(&self) -> Self {
-        Self {
-            body: self.body.clone(),
-            placeholders: self
-                .placeholders
-                .iter()
-                .map(Placeholder::without_raw)
-                .collect(),
-        }
     }
 }
 
@@ -614,41 +570,6 @@ impl Layout {
         }
     }
 
-    /// Returns a copy stripped of per-leaf raw scalar literals so baseline
-    /// layout digests and structural comparisons do not treat pure value edits
-    /// as layout changes.
-    pub(crate) fn without_raw_scalars(&self) -> Self {
-        let format = match &self.format {
-            FormatLayout::Dotenv {
-                entries,
-                trailing_comments,
-            } => FormatLayout::Dotenv {
-                entries: entries.clone(),
-                trailing_comments: trailing_comments.clone(),
-            },
-            FormatLayout::Json {
-                indent,
-                colon_space,
-                template,
-            } => FormatLayout::Json {
-                indent: *indent,
-                colon_space: *colon_space,
-                template: template.as_ref().map(Template::without_raw),
-            },
-            FormatLayout::Yaml { template } => FormatLayout::Yaml {
-                template: template.as_ref().map(Template::without_raw),
-            },
-            FormatLayout::Toml { template } => FormatLayout::Toml {
-                template: template.as_ref().map(Template::without_raw),
-            },
-        };
-        Self {
-            line_ending: self.line_ending,
-            trailing_newline: self.trailing_newline,
-            format,
-        }
-    }
-
     pub(crate) fn line_ending(&self) -> LineEnding {
         self.line_ending
     }
@@ -742,15 +663,6 @@ impl Layout {
             FormatLayout::Json { template, .. }
             | FormatLayout::Yaml { template }
             | FormatLayout::Toml { template } => template.as_ref(),
-            FormatLayout::Dotenv { .. } => None,
-        }
-    }
-
-    pub(crate) fn template_mut(&mut self) -> Option<&mut Template> {
-        match &mut self.format {
-            FormatLayout::Json { template, .. }
-            | FormatLayout::Yaml { template }
-            | FormatLayout::Toml { template } => template.as_mut(),
             FormatLayout::Dotenv { .. } => None,
         }
     }
@@ -932,22 +844,11 @@ fn merge_placeholders(
             (Some(b), Some(our), Some(their)) if our == b => their.clone(),
             (Some(b), Some(our), Some(their)) if their == b => our.clone(),
             (_, Some(our), Some(their)) => {
-                // Both sides exist; pick the token that actually appears in the
-                // merged body and prefer the side whose raw literal changed.
-                let mut entry = if merged_body.contains(our.token()) {
+                if merged_body.contains(our.token()) {
                     our.clone()
                 } else {
                     their.clone()
-                };
-                if base_p.is_some_and(|b| b.raw_source() == our.raw_source())
-                    && merged_body.contains(their.token())
-                {
-                    entry.set_raw(
-                        their.raw_source().map(str::to_owned),
-                        their.original_scalar().cloned(),
-                    );
                 }
-                entry
             }
             (_, Some(our), None) => our.clone(),
             (_, None, Some(their)) => their.clone(),
@@ -1096,6 +997,8 @@ pub struct SourceDocument {
     format: SourceFormat,
     root: Node,
     layout: Layout,
+    #[serde(skip)]
+    raw_scalars: BTreeMap<NodePath, RawScalar>,
 }
 
 impl fmt::Debug for SourceDocument {
@@ -1105,6 +1008,7 @@ impl fmt::Debug for SourceDocument {
             .field("format", &self.format)
             .field("root", &self.root)
             .field("layout", &self.layout)
+            .field("raw_scalars_count", &self.raw_scalars.len())
             .finish()
     }
 }
@@ -1115,6 +1019,21 @@ impl SourceDocument {
             format,
             root,
             layout,
+            raw_scalars: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn with_raw_scalars(
+        format: SourceFormat,
+        root: Node,
+        layout: Layout,
+        raw_scalars: BTreeMap<NodePath, RawScalar>,
+    ) -> Self {
+        Self {
+            format,
+            root,
+            layout,
+            raw_scalars,
         }
     }
 
@@ -1130,8 +1049,31 @@ impl SourceDocument {
         &self.layout
     }
 
+    pub(crate) fn raw_scalars(&self) -> &BTreeMap<NodePath, RawScalar> {
+        &self.raw_scalars
+    }
+
+    pub(crate) fn preserved_raw(&self, path: &NodePath, current: &Scalar) -> Option<&str> {
+        self.raw_scalars
+            .get(path)
+            .and_then(|raw| raw.preserved_raw(current))
+    }
+
     pub fn semantic_eq(&self, other: &Self) -> bool {
-        self.format == other.format && self.root == other.root && self.layout == other.layout
+        self.format == other.format
+            && self.root == other.root
+            && self.layout == other.layout
+            && self.effective_raw_scalars() == other.effective_raw_scalars()
+    }
+
+    fn effective_raw_scalars(&self) -> BTreeMap<&NodePath, &str> {
+        self.raw_scalars
+            .iter()
+            .filter_map(|(path, raw)| {
+                let current = self.root.at_path(path)?.scalar()?;
+                raw.preserved_raw(current).map(|text| (path, text))
+            })
+            .collect()
     }
 
     /// Compares format and semantic data (all mapping keys and values,

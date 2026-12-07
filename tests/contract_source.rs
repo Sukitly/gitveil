@@ -551,7 +551,7 @@ fn merge_template_preserves_theirs_comment_edit_and_conflicts_on_overlapping_edi
 }
 
 #[test]
-fn placeholder_debug_redacts_raw_scalar_literals() {
+fn layout_serialization_and_debug_never_contain_raw_scalar_values() {
     let secret = "super-secret-raw-literal-canary";
     for (format, input) in [
         (SourceFormat::Yaml, format!("k: '{secret}'\n")),
@@ -563,6 +563,11 @@ fn placeholder_debug_redacts_raw_scalar_literals() {
         assert!(
             !debug.contains(secret),
             "{format} Debug output leaked raw scalar literal: {debug}"
+        );
+        let serialized_layout = serde_json::to_string(doc.layout()).expect("serialize layout");
+        assert!(
+            !serialized_layout.contains(secret),
+            "{format} serialized layout must never contain secret values: {serialized_layout}"
         );
     }
 }

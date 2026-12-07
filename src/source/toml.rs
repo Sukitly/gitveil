@@ -4,7 +4,8 @@ use indexmap::IndexMap;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 
 use super::{
-    Layout, LineEnding, Node, NodePath, Placeholder, Scalar, SourceDocument, SourceError, Template,
+    Layout, LineEnding, Node, NodePath, Placeholder, RawScalar, Scalar, SourceDocument,
+    SourceError, Template,
 };
 use crate::config::SourceFormat;
 
@@ -17,11 +18,13 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
         })?;
     let root = extract_table(syntax.as_table(), &NodePath::root())?;
     let mut placeholders = Vec::new();
+    let mut raw_scalars = BTreeMap::new();
     scrub_table(
         syntax.as_table_mut(),
         &NodePath::root(),
         &root,
         &mut placeholders,
+        &mut raw_scalars,
     );
     let mut layout = Layout::new_for_format(
         SourceFormat::Toml,
@@ -29,7 +32,12 @@ pub(super) fn parse(input: &str) -> Result<SourceDocument, SourceError> {
         input.ends_with('\n'),
     );
     layout.set_template(Template::new(syntax.to_string(), placeholders));
-    Ok(SourceDocument::new(SourceFormat::Toml, root, layout))
+    Ok(SourceDocument::with_raw_scalars(
+        SourceFormat::Toml,
+        root,
+        layout,
+        raw_scalars,
+    ))
 }
 
 pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError> {
@@ -40,16 +48,11 @@ pub(super) fn generate(document: &SourceDocument) -> Result<Vec<u8>, SourceError
         .body()
         .parse::<DocumentMut>()
         .map_err(|error| generate_error(error.to_string()))?;
-    let by_token: BTreeMap<&str, &Placeholder> = template
-        .placeholders()
-        .iter()
-        .map(|placeholder| (placeholder.token(), placeholder))
-        .collect();
     reconcile_table(
         syntax.as_table_mut(),
         document.root(),
         &NodePath::root(),
-        &by_token,
+        document.raw_scalars(),
     )?;
     let mut output = syntax.to_string();
     if !document.layout().trailing_newline() {
@@ -129,19 +132,28 @@ fn scrub_table(
     path: &NodePath,
     root: &Node,
     placeholders: &mut Vec<Placeholder>,
+    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
 ) {
     for (key, item) in table.iter_mut() {
         let child = path.child_key(key.get());
-        scrub_item(item, &child, root, placeholders);
+        scrub_item(item, &child, root, placeholders, raw_scalars);
     }
 }
 
-fn scrub_item(item: &mut Item, path: &NodePath, root: &Node, placeholders: &mut Vec<Placeholder>) {
+fn scrub_item(
+    item: &mut Item,
+    path: &NodePath,
+    root: &Node,
+    placeholders: &mut Vec<Placeholder>,
+    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
+) {
     match item {
         Item::None => {}
-        Item::Value(value) => scrub_value(value, path, root, placeholders),
-        Item::Table(table) => scrub_table(table, path, root, placeholders),
-        Item::ArrayOfTables(tables) => scrub_array_of_tables(tables, path, root, placeholders),
+        Item::Value(value) => scrub_value(value, path, root, placeholders, raw_scalars),
+        Item::Table(table) => scrub_table(table, path, root, placeholders, raw_scalars),
+        Item::ArrayOfTables(tables) => {
+            scrub_array_of_tables(tables, path, root, placeholders, raw_scalars);
+        }
     }
 }
 
@@ -150,9 +162,16 @@ fn scrub_array_of_tables(
     path: &NodePath,
     root: &Node,
     placeholders: &mut Vec<Placeholder>,
+    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
 ) {
     for (index, table) in tables.iter_mut().enumerate() {
-        scrub_table(table, &path.child_index(index), root, placeholders);
+        scrub_table(
+            table,
+            &path.child_index(index),
+            root,
+            placeholders,
+            raw_scalars,
+        );
     }
 }
 
@@ -167,16 +186,29 @@ fn scrub_value(
     path: &NodePath,
     root: &Node,
     placeholders: &mut Vec<Placeholder>,
+    raw_scalars: &mut BTreeMap<NodePath, RawScalar>,
 ) {
     match value {
         Value::Array(array) => {
             for (index, value) in array.iter_mut().enumerate() {
-                scrub_value(value, &path.child_index(index), root, placeholders);
+                scrub_value(
+                    value,
+                    &path.child_index(index),
+                    root,
+                    placeholders,
+                    raw_scalars,
+                );
             }
         }
         Value::InlineTable(table) => {
             for (key, value) in table.iter_mut() {
-                scrub_value(value, &path.child_key(key.get()), root, placeholders);
+                scrub_value(
+                    value,
+                    &path.child_key(key.get()),
+                    root,
+                    placeholders,
+                    raw_scalars,
+                );
             }
         }
         Value::String(formatted) => {
@@ -186,13 +218,10 @@ fn scrub_value(
             let decor = value.decor().clone();
             *value = Value::from(token.clone());
             *value.decor_mut() = decor;
-            let placeholder = match root.at_path(path).and_then(Node::scalar) {
-                Some(scalar) => {
-                    Placeholder::with_raw(token, path.clone(), raw_source, scalar.clone())
-                }
-                None => Placeholder::new(token, path.clone()),
-            };
-            placeholders.push(placeholder);
+            if let Some(scalar) = root.at_path(path).and_then(Node::scalar) {
+                raw_scalars.insert(path.clone(), RawScalar::new(raw_source, scalar.clone()));
+            }
+            placeholders.push(Placeholder::new(token, path.clone()));
         }
         Value::Integer(_) | Value::Float(_) | Value::Boolean(_) | Value::Datetime(_) => {
             let raw_source = raw_toml_literal(value);
@@ -200,13 +229,10 @@ fn scrub_value(
             let decor = value.decor().clone();
             *value = Value::from(token.clone());
             *value.decor_mut() = decor;
-            let placeholder = match root.at_path(path).and_then(Node::scalar) {
-                Some(scalar) => {
-                    Placeholder::with_raw(token, path.clone(), raw_source, scalar.clone())
-                }
-                None => Placeholder::new(token, path.clone()),
-            };
-            placeholders.push(placeholder);
+            if let Some(scalar) = root.at_path(path).and_then(Node::scalar) {
+                raw_scalars.insert(path.clone(), RawScalar::new(raw_source, scalar.clone()));
+            }
+            placeholders.push(Placeholder::new(token, path.clone()));
         }
     }
 }
@@ -219,7 +245,7 @@ fn reconcile_table(
     table: &mut Table,
     node: &Node,
     path: &NodePath,
-    placeholders: &BTreeMap<&str, &Placeholder>,
+    raw_scalars: &BTreeMap<NodePath, RawScalar>,
 ) -> Result<(), SourceError> {
     let Node::Mapping(values) = node else {
         return Err(SourceError::LayoutMismatch(path.clone()));
@@ -239,7 +265,7 @@ fn reconcile_table(
     for (key, item) in table.iter_mut() {
         let child_path = path.child_key(key.get());
         if let Some(child) = values.get(key.get()) {
-            reconcile_item(item, child, &child_path, placeholders)?;
+            reconcile_item(item, child, &child_path, raw_scalars)?;
         }
     }
 
@@ -259,7 +285,7 @@ fn reconcile_item(
     item: &mut Item,
     node: &Node,
     path: &NodePath,
-    placeholders: &BTreeMap<&str, &Placeholder>,
+    raw_scalars: &BTreeMap<NodePath, RawScalar>,
 ) -> Result<(), SourceError> {
     match item {
         Item::None => {
@@ -271,11 +297,11 @@ fn reconcile_item(
                 *item = node_to_edit_item(node, path)?;
                 Ok(())
             }
-            _ => reconcile_value(value, node, path, placeholders),
+            _ => reconcile_value(value, node, path, raw_scalars),
         },
         Item::Table(table) => {
             if matches!(node, Node::Mapping(_)) {
-                reconcile_table(table, node, path, placeholders)
+                reconcile_table(table, node, path, raw_scalars)
             } else {
                 *item = node_to_edit_item(node, path)?;
                 Ok(())
@@ -288,7 +314,7 @@ fn reconcile_item(
             };
             if tables.len() == values.len() {
                 for (index, (table, value)) in tables.iter_mut().zip(values).enumerate() {
-                    reconcile_table(table, value, &path.child_index(index), placeholders)?;
+                    reconcile_table(table, value, &path.child_index(index), raw_scalars)?;
                 }
                 Ok(())
             } else {
@@ -303,7 +329,7 @@ fn reconcile_value(
     value: &mut Value,
     node: &Node,
     path: &NodePath,
-    placeholders: &BTreeMap<&str, &Placeholder>,
+    raw_scalars: &BTreeMap<NodePath, RawScalar>,
 ) -> Result<(), SourceError> {
     match value {
         Value::Array(array) => {
@@ -315,7 +341,7 @@ fn reconcile_value(
             };
             if array.len() == values.len() {
                 for (index, (item, node)) in array.iter_mut().zip(values).enumerate() {
-                    reconcile_value(item, node, &path.child_index(index), placeholders)?;
+                    reconcile_value(item, node, &path.child_index(index), raw_scalars)?;
                 }
                 Ok(())
             } else {
@@ -343,7 +369,7 @@ fn reconcile_value(
             for (key, item) in table.iter_mut() {
                 let child_path = path.child_key(key.get());
                 if let Some(child) = values.get(key.get()) {
-                    reconcile_value(item, child, &child_path, placeholders)?;
+                    reconcile_value(item, child, &child_path, raw_scalars)?;
                 }
             }
             for (key, child) in values {
@@ -358,8 +384,9 @@ fn reconcile_value(
             let token_str = token.value().clone();
             let decor = value.decor().clone();
             if let Some(scalar) = node.scalar()
-                && let Some(placeholder) = placeholders.get(token_str.as_str())
-                && let Some(raw) = placeholder.preserved_raw(scalar)
+                && let Some(raw) = raw_scalars
+                    .get(path)
+                    .and_then(|entry| entry.preserved_raw(scalar))
             {
                 *value = parse_toml_literal(raw)?;
                 *value.decor_mut() = decor;
