@@ -63,9 +63,9 @@ With raw literal:    u32_be(1 + 4 + len(payload) + len(raw)) || (tag | 0x80) || 
 | `0x05` | Null | Empty |
 | `0x06` | DateTime | RFC 3339 / TOML UTF-8 bytes |
 
-Keeping optional original source literals (`'single'`, `0x1F`, `1_000`, `\u00e9`, etc.) inside each bucket-padded leaf plaintext guarantees that `layout` remains strictly structural (zero copies of any secret value) and stays byte-for-byte unchanged across pure value edits.
+Keeping optional original source literals (`'single'`, `0x1F`, `1_000`, `\u00e9`, etc.) inside each bucket-padded leaf plaintext — and omitting them whenever the source matches the format's default canonical rendering — guarantees that `layout` remains strictly structural (zero copies of any secret value) and stays byte-for-byte unchanged across pure value edits.
 
-Bucket padding ensures that `null`, `bool`, empty strings, and short scalars produce identical 32-byte padded plaintexts (and identical `GV2[...]` ciphertext lengths), concealing scalar types and exact lengths for short secrets. Coarse bucket size (32-byte multiples) remains observable for longer values.
+Bucket padding ensures that `null`, `bool`, empty strings, and standard scalars up to 27 payload bytes (or up to 23 combined `len(payload) + len(raw)` bytes when a non-canonical raw source literal is preserved) produce identical 32-byte padded plaintexts and identical `GV2[...]` ciphertext lengths, concealing scalar types and exact lengths for short secrets. Coarse bucket size (32-byte multiples) remains observable for longer values.
 
 ### Leaf AAD
 

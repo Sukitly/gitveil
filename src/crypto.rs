@@ -675,23 +675,23 @@ mod tests {
         let (id, recipient) = keypair();
         let doc = parse(
             SourceFormat::Json,
-            b"{\"empty\":\"\",\"flag\":true,\"nothing\":null,\"short\":\"abc\",\"num\":42}\n",
+            b"{\"empty\":\"\",\"flag\":true,\"nothing\":null,\"short\":\"abc\",\"num\":42,\"len27\":\"0123456789abcdef0123456789a\"}\n",
         )
         .expect("doc");
         let ct = encrypt_new(&doc, &policy(vec![recipient])).expect("encrypt");
         let env = CiphertextEnvelope::parse(&ct, SourceFormat::Json).expect("env");
         let lengths: Vec<usize> = env.leaf_ciphertexts().values().map(String::len).collect();
-        assert_eq!(lengths.len(), 5);
+        assert_eq!(lengths.len(), 6);
         assert!(
             lengths.iter().all(|&len| len == lengths[0]),
-            "short scalars of different types must pad to identical ciphertext lengths: {lengths:?}"
+            "short scalars of different types up to 27 bytes must pad to identical 32-byte bucket lengths: {lengths:?}"
         );
 
         // Editing a value's length must never alter the layout ciphertext or
         // leak value lengths through the layout blob.
         let edited = parse(
             SourceFormat::Json,
-            b"{\"empty\":\"\",\"flag\":true,\"nothing\":null,\"short\":\"0123456789abcdef0123456789abcdef\",\"num\":42}\n",
+            b"{\"empty\":\"\",\"flag\":true,\"nothing\":null,\"short\":\"0123456789abcdef0123456789abcdef\",\"num\":42,\"len27\":\"0123456789abcdef0123456789a\"}\n",
         )
         .expect("edited doc");
         let ct2 = edit_existing(&ct, &edited, &[id]).expect("edit");

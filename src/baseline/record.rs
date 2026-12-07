@@ -11,10 +11,12 @@
 //! covering the whole document including its layout.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::envelope::CiphertextEnvelope;
 use crate::source::{DotenvLayout, FormatLayout, Layout, Node, SourceDocument};
@@ -27,30 +29,60 @@ const CIPHER_DOMAIN: &[u8] = b"gitveil-baseline-cipher-v1";
 const CIPHER_LAYOUT_DOMAIN: &[u8] = b"gitveil-baseline-cipher-layout-v1";
 
 /// One side's view of a sync unit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnitView<'a> {
     pub(crate) node: &'a Node,
     entry: Option<&'a DotenvLayout>,
     layout: Option<&'a Layout>,
+    raw_scalars: BTreeMap<String, &'a str>,
+}
+
+impl fmt::Debug for UnitView<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UnitView")
+            .field("node", &self.node)
+            .field("entry", &self.entry)
+            .field("layout", &self.layout)
+            .field("raw_scalar_count", &self.raw_scalars.len())
+            .finish()
+    }
 }
 
 /// Returns the view of one sync unit of a document, when present.
 pub fn unit_view<'a>(document: &'a SourceDocument, key: &str) -> Option<UnitView<'a>> {
     match document.root() {
-        Node::Mapping(values) => values.get(key).map(|node| UnitView {
-            node,
-            entry: document
-                .layout()
-                .dotenv()
-                .iter()
-                .find(|entry| entry.key == key),
-            layout: None,
+        Node::Mapping(values) => values.get(key).map(|node| {
+            let raw_scalars = document
+                .effective_raw_scalars()
+                .into_iter()
+                .filter(|(path, _)| path.top_level_unit() == key)
+                .map(|(path, raw)| (path.canonical_key(), raw))
+                .collect();
+            UnitView {
+                node,
+                entry: document
+                    .layout()
+                    .dotenv()
+                    .iter()
+                    .find(|entry| entry.key == key),
+                layout: None,
+                raw_scalars,
+            }
         }),
-        root if key == BaselineRecord::ROOT_UNIT => Some(UnitView {
-            node: root,
-            entry: None,
-            layout: Some(document.layout()),
-        }),
+        root if key == BaselineRecord::ROOT_UNIT => {
+            let raw_scalars = document
+                .effective_raw_scalars()
+                .into_iter()
+                .map(|(path, raw)| (path.canonical_key(), raw))
+                .collect();
+            Some(UnitView {
+                node: root,
+                entry: None,
+                layout: Some(document.layout()),
+                raw_scalars,
+            })
+        }
         _ => None,
     }
 }
@@ -90,12 +122,13 @@ pub(crate) fn residual_layout(document: &SourceDocument) -> Layout {
     }
 }
 
-fn unit_bytes(view: &UnitView<'_>) -> Vec<u8> {
+fn unit_bytes(view: &UnitView<'_>) -> Zeroizing<Vec<u8>> {
     // `Node`, `DotenvLayout`, and `Layout` serialize infallibly: every
     // mapping key is a string and numbers travel as strings. A panic here is
     // preferable to collapsing different units onto the digest of empty
     // bytes, which would silently corrupt arbitration.
-    let mut bytes = serde_json::to_vec(view.node).expect("baseline unit node serializes");
+    let mut bytes =
+        Zeroizing::new(serde_json::to_vec(view.node).expect("baseline unit node serializes"));
     bytes.push(0);
     if let Some(entry) = view.entry {
         bytes.extend(serde_json::to_vec(entry).expect("baseline dotenv entry serializes"));
@@ -103,6 +136,11 @@ fn unit_bytes(view: &UnitView<'_>) -> Vec<u8> {
     bytes.push(0);
     if let Some(layout) = view.layout {
         bytes.extend(serde_json::to_vec(layout).expect("baseline layout serializes"));
+    }
+    bytes.push(0);
+    if !view.raw_scalars.is_empty() {
+        bytes
+            .extend(serde_json::to_vec(&view.raw_scalars).expect("baseline raw scalars serialize"));
     }
     bytes
 }

@@ -531,3 +531,38 @@ fn partial_conflict_preserves_auto_merged_keys_outside_markers() {
         "<<<<<<< ours\nA=ours\n=======\nA=theirs\n>>>>>>> theirs\nB=theirs-only\nC=ours-only\n"
     );
 }
+
+#[test]
+fn layout_conflict_preserves_one_sided_data_changes_outside_markers() {
+    let fixture = GitFixture::new();
+    fixture.initialize();
+    seal_and_commit(&fixture, "# c\nA=1\nB=1\n", "base");
+    assert_success(fixture.run_git(&["branch", "feature"]), "create feature");
+
+    seal_and_commit(&fixture, "# ours\nA=1\nB=1\n", "ours comment");
+    assert_success(
+        fixture.run_git(&["checkout", "-q", "feature"]),
+        "checkout feature",
+    );
+    assert_success(fixture.run_gitveil(&["open"]), "sync feature plaintext");
+    seal_and_commit(
+        &fixture,
+        "# theirs\nA=1\nB=theirs-only\n",
+        "theirs comment and B",
+    );
+    assert_success(
+        fixture.run_git(&["checkout", "-q", "main"]),
+        "checkout main",
+    );
+    assert_success(fixture.run_gitveil(&["open"]), "sync main plaintext");
+    let merge = fixture.run_git(&["merge", "--no-edit", "feature"]);
+    assert!(!merge.status.success(), "must conflict on ciphertext");
+
+    let resolved = fixture.run_gitveil(&["resolve"]);
+    assert_eq!(resolved.status.code(), Some(1), "comment conflict exits 1");
+    let plaintext = String::from_utf8(read(&fixture, "secret.env")).expect("utf-8");
+    assert_eq!(
+        plaintext,
+        "<<<<<<< ours\n# ours\n=======\n# theirs\n>>>>>>> theirs\nA=1\nB=theirs-only\n"
+    );
+}

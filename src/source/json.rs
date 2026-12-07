@@ -187,10 +187,15 @@ fn build_json_template(
     let mut raw_scalars = BTreeMap::new();
     for replacement in replacements {
         if let Some(scalar) = root.at_path(&replacement.path).and_then(Node::scalar) {
-            raw_scalars.insert(
-                replacement.path.clone(),
-                RawScalar::new(replacement.raw_source, scalar.clone()),
-            );
+            let default_rendered = to_value(&Node::Scalar(scalar.clone()))
+                .ok()
+                .and_then(|value| serde_json::to_string(&value).ok());
+            if default_rendered.as_deref() != Some(replacement.raw_source.as_str()) {
+                raw_scalars.insert(
+                    replacement.path.clone(),
+                    RawScalar::new(replacement.raw_source, scalar.clone()),
+                );
+            }
         }
         placeholders.push(Placeholder::new(replacement.token, replacement.path));
     }
