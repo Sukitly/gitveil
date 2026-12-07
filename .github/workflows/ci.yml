@@ -58,6 +58,9 @@ jobs:
       - name: Check documentation links
         run: ./scripts/check-doc-links.py
 
+      - name: Check third-party license notices
+        run: ./scripts/generate-third-party-notices.py --check
+
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 

@@ -7,10 +7,12 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "LICENSE"
+      - "THIRD-PARTY-NOTICES.txt"
       - "scripts/_lib/release_archive.py"
       - "scripts/_lib/release_installer.py"
       - "scripts/assemble-release-assets.py"
       - "scripts/build-release-archive.py"
+      - "scripts/generate-third-party-notices.py"
       - "tests/package_contract.rs"
       - "tests/release_installer_contract.rs"
   push:

@@ -23,6 +23,10 @@ fn assert_installed_layout(prefix: &Path) {
     let files = [
         (PathBuf::from("bin/gitveil"), 0o755),
         (PathBuf::from("share/licenses/gitveil/LICENSE"), 0o644),
+        (
+            PathBuf::from("share/licenses/gitveil/THIRD-PARTY-NOTICES.txt"),
+            0o644,
+        ),
     ];
     for (relative, expected_mode) in files {
         let installed = prefix.join(relative);
@@ -36,6 +40,13 @@ fn assert_installed_layout(prefix: &Path) {
     let tracked_license = fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("LICENSE"))
         .expect("tracked Gitveil license");
     assert_eq!(installed_license, tracked_license);
+
+    let installed_notices = fs::read(prefix.join("share/licenses/gitveil/THIRD-PARTY-NOTICES.txt"))
+        .expect("installed third-party notices");
+    let tracked_notices =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("THIRD-PARTY-NOTICES.txt"))
+            .expect("tracked third-party notices");
+    assert_eq!(installed_notices, tracked_notices);
 
     let output = command_output(Command::new(prefix.join("bin/gitveil")).arg("--version"));
     assert_success(output, "installed Gitveil version check");

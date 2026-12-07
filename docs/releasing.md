@@ -15,7 +15,7 @@ gitveil-installer.sh
 SHA256SUMS
 ```
 
-Every native archive contains `bin/gitveil` and `share/licenses/gitveil/LICENSE` as one installation unit. `gitveil-installer.sh` embeds the four archive digests and a fixed `vMAJOR.MINOR.PATCH` download path. It never resolves a moving branch or downloads an executable that is not covered by its embedded checksum table.
+Every native archive contains `bin/gitveil`, `share/licenses/gitveil/LICENSE`, and `share/licenses/gitveil/THIRD-PARTY-NOTICES.txt` as one installation unit. `gitveil-installer.sh` embeds the four archive digests and a fixed `vMAJOR.MINOR.PATCH` download path. It never resolves a moving branch or downloads an executable that is not covered by its embedded checksum table.
 
 Published releases are immutable. Their tag and assets cannot be replaced or deleted. A release that needs a code or packaging correction must use a new patch version.
 

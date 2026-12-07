@@ -15,6 +15,7 @@ import tempfile
 
 RELEASE_FILES = (
     ("share/licenses/gitveil/LICENSE", 0o644),
+    ("share/licenses/gitveil/THIRD-PARTY-NOTICES.txt", 0o644),
     ("bin/gitveil", 0o755),
 )
 
@@ -148,6 +149,9 @@ def build_archive(root: Path, output_dir: Path, binary: Path) -> Path:
         destinations = {
             binary: staging_root / "bin" / "gitveil",
             root / "LICENSE": staging_root / "share" / "licenses" / "gitveil" / "LICENSE",
+            root / "THIRD-PARTY-NOTICES.txt": (
+                staging_root / "share" / "licenses" / "gitveil" / "THIRD-PARTY-NOTICES.txt"
+            ),
         }
         for source, destination in destinations.items():
             if not source.is_file():
