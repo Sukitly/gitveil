@@ -1,5 +1,7 @@
 //! `gitveil seal`: plaintext -> incremental post-quantum ciphertext.
 
+use std::collections::HashSet;
+
 use crate::baseline::CipherSummary;
 use crate::crypto;
 use crate::envelope::CiphertextEnvelope;
@@ -36,13 +38,28 @@ pub(crate) fn seal(
     let entries = workspace.entries(paths, profile)?;
     let _lock = workspace.lock()?;
     let managed_paths: Vec<ManagedPath> = entries.iter().map(|e| e.path().clone()).collect();
+    let cipher_paths: Vec<ManagedPath> = entries
+        .iter()
+        .map(ResolvedManifestEntry::ciphertext_path)
+        .collect();
     let protection = workspace.probe_plaintext_protection(&managed_paths)?;
+    let unmerged = workspace
+        .repository()
+        .map(|repository| repository.unmerged_paths(&cipher_paths))
+        .transpose()?
+        .unwrap_or_default();
     let identities = workspace.identities();
     Ok(entries
         .into_iter()
         .map(|entry| SealReport {
             path: entry.path().clone(),
-            result: seal_entry(workspace, &protection, identities.as_deref(), &entry),
+            result: seal_entry(
+                workspace,
+                &protection,
+                &unmerged,
+                identities.as_deref(),
+                &entry,
+            ),
         })
         .collect())
 }
@@ -50,6 +67,7 @@ pub(crate) fn seal(
 fn seal_entry(
     workspace: &Workspace,
     protection: &PlaintextProtection,
+    unmerged: &HashSet<ManagedPath>,
     identities: std::result::Result<&[age::pq::Identity], &GitveilError>,
     entry: &ResolvedManifestEntry<'_>,
 ) -> Result<SealOutcome> {
@@ -104,8 +122,7 @@ fn seal_entry(
             workspace,
             entry,
             &desired,
-            bytes,
-            envelope,
+            (bytes, envelope, unmerged.contains(&cipher_path)),
             remote_doc.as_ref(),
             identities,
         )?;
@@ -145,16 +162,20 @@ fn ensure_sync_ready(
     workspace: &Workspace,
     entry: &ResolvedManifestEntry<'_>,
     desired: &SourceDocument,
-    existing_bytes: &[u8],
-    existing_envelope: &CiphertextEnvelope,
+    existing: (&[u8], &CiphertextEnvelope, bool),
     remote_doc: Option<&SourceDocument>,
     identities: &[age::pq::Identity],
 ) -> Result<()> {
+    let (existing_bytes, existing_envelope, is_unmerged) = existing;
     let path = entry.path();
     let cipher_path = entry.ciphertext_path();
     let summary = CipherSummary::from_envelope(existing_envelope);
     let bytes_sha256 = sha256_hex(existing_bytes);
-    let index_conflict = workspace.index_conflict_state(&cipher_path)?;
+    let index_conflict = if is_unmerged {
+        Some(workspace.index_conflict_stages(&cipher_path)?)
+    } else {
+        None
+    };
     let baseline = workspace
         .baseline_store()
         .and_then(|store| store.load(path));

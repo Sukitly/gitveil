@@ -1,15 +1,16 @@
 mod document;
 mod dotenv;
 mod json;
+mod layout_merge;
 mod strict;
 mod toml;
 mod yaml;
 
-pub(crate) use document::LayoutMerge;
 pub use document::{
     DotenvLayout, FormatLayout, JsonIndent, Layout, Leaf, LineEnding, Node, NodePath, PathSegment,
     Placeholder, QuoteStyle, Scalar, SourceDocument, SourceError, Template,
 };
+pub(crate) use layout_merge::LayoutMerge;
 
 use crate::config::SourceFormat;
 

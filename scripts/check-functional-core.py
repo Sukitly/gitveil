@@ -16,6 +16,7 @@ PURE_FILES = [
     "src/source/document.rs",
     "src/source/dotenv.rs",
     "src/source/json.rs",
+    "src/source/layout_merge.rs",
     "src/source/mod.rs",
     "src/source/strict.rs",
     "src/source/toml.rs",

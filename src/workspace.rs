@@ -276,24 +276,6 @@ impl Workspace {
         })
     }
 
-    /// Returns the unmerged index stage hashes for `cipher_path` if Git
-    /// currently marks it conflicted in the index.
-    pub(crate) fn index_conflict_state(
-        &self,
-        cipher_path: &ManagedPath,
-    ) -> Result<Option<IndexConflictState>> {
-        let Some(repository) = &self.repository else {
-            return Ok(None);
-        };
-        if !repository
-            .unmerged_paths(std::slice::from_ref(cipher_path))?
-            .contains(cipher_path)
-        {
-            return Ok(None);
-        }
-        self.index_conflict_stages(cipher_path).map(Some)
-    }
-
     /// Reads stage 2 (`ours`) and stage 3 (`theirs`) hashes for a path already
     /// known to be unmerged in the Git index.
     pub(crate) fn index_conflict_stages(
