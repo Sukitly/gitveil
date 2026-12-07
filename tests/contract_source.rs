@@ -418,3 +418,151 @@ fn dotenv_unquoted_values_with_inner_quotes_render_verbatim() {
         assert!(parsed.semantic_eq(&reparsed));
     }
 }
+
+#[test]
+fn dotenv_empty_unquoted_value_round_trips_byte_for_byte() {
+    let input = b"A=1\nD=\nE=\"\"\n";
+    let parsed = parse(SourceFormat::Dotenv, input).expect("parse dotenv");
+    let (rendered, reparsed) = parsed.render_verified().expect("render_verified");
+    assert_eq!(rendered, input);
+    assert!(parsed.semantic_eq(&reparsed));
+}
+
+#[test]
+fn yaml_nested_block_scalars_and_flow_multiline_strings_round_trip_and_edit_cleanly() {
+    let input = "\
+# TLS credentials
+tls:
+  cert: |
+    -----BEGIN CERTIFICATE-----
+    line1
+    line2
+    -----END CERTIFICATE-----
+  quoted: \"l1\\nl2\"
+  items: [1, \"l1\\nl2\"]
+";
+    let parsed = parse(SourceFormat::Yaml, input.as_bytes()).expect("parse yaml");
+    let (rendered, reparsed) = parsed.render_verified().expect("round trip original");
+    assert_eq!(
+        String::from_utf8(rendered).expect("utf8"),
+        input,
+        "unchanged nested block scalars and flow strings must round-trip verbatim"
+    );
+    assert!(parsed.data_eq(&reparsed));
+
+    // Modify both the nested block scalar and the flow-array multiline string,
+    // keeping the original layout template.
+    let edited_source = "\
+# TLS credentials
+tls:
+  cert: |
+    -----BEGIN CERTIFICATE-----
+    updated-line-1
+    updated-line-2
+    -----END CERTIFICATE-----
+  quoted: \"updated\\nquoted\"
+  items: [1, \"flow\\nmultiline\"]
+";
+    let edited_root = parse(SourceFormat::Yaml, edited_source.as_bytes())
+        .expect("parse edited")
+        .root()
+        .clone();
+    let updated = SourceDocument::new(SourceFormat::Yaml, edited_root, parsed.layout().clone());
+    let (updated_bytes, updated_reparsed) = updated
+        .render_verified()
+        .expect("edited nested block scalar and flow multiline string must re-parse");
+    assert!(updated.data_eq(&updated_reparsed));
+    let updated_text = String::from_utf8(updated_bytes).expect("utf8");
+    assert!(
+        updated_text.contains("    updated-line-1\n    updated-line-2"),
+        "nested block scalar must stay indented under its key:\n{updated_text}"
+    );
+    assert!(
+        updated_text.contains("items: [1, \"flow\\nmultiline\"]"),
+        "flow sequence multiline string must stay single-line double-quoted:\n{updated_text}"
+    );
+}
+
+#[test]
+fn raw_scalar_formatting_is_preserved_across_yaml_toml_and_json() {
+    // YAML: single quotes, hex, tilde null, scientific float, octal-looking 012
+    let yaml_input = "\
+# yaml formatting
+quoted: 'single'
+hex: 0x1F
+empty: ~
+sci: 1e3
+octal_like: 012
+";
+    let yaml_doc = parse(SourceFormat::Yaml, yaml_input.as_bytes()).expect("parse yaml");
+    let (yaml_out, _) = yaml_doc.render_verified().expect("verify yaml");
+    assert_eq!(String::from_utf8(yaml_out).expect("utf8"), yaml_input);
+
+    // TOML: multiline basic string and underscored integer
+    let toml_input = "\
+# toml formatting
+cert = \"\"\"
+line1
+line2
+\"\"\"
+limit = 1_000
+hex = 0x1f
+";
+    let toml_doc = parse(SourceFormat::Toml, toml_input.as_bytes()).expect("parse toml");
+    let (toml_out, _) = toml_doc.render_verified().expect("verify toml");
+    assert_eq!(String::from_utf8(toml_out).expect("utf8"), toml_input);
+
+    // JSON: inline array, unicode escape, compact colon spacing
+    let json_inline = "{\"a\": 1, \"arr\": [1, 2, 3], \"accent\": \"\\u00e9\"}\n";
+    let json_doc = parse(SourceFormat::Json, json_inline.as_bytes()).expect("parse json");
+    let (json_out, _) = json_doc.render_verified().expect("verify json");
+    assert_eq!(String::from_utf8(json_out).expect("utf8"), json_inline);
+}
+
+#[test]
+fn merge_template_preserves_theirs_comment_edit_and_conflicts_on_overlapping_edit() {
+    // Main adds a key at the end while feat edits the top comment: both must survive.
+    let base = parse(SourceFormat::Yaml, b"# top base\na: 1\n").expect("base");
+    let ours = parse(SourceFormat::Yaml, b"# top base\na: 1\nb: 2\n").expect("ours");
+    let theirs = parse(SourceFormat::Yaml, b"# top feat\na: 1\n").expect("theirs");
+    let merged_layout = Layout::merge_three_way(base.layout(), ours.layout(), theirs.layout())
+        .expect("non-overlapping comment edit and key addition must merge");
+    let gitveil::semantic::MergeResult::Merged(root) =
+        gitveil::semantic::merge(base.root(), ours.root(), theirs.root())
+    else {
+        panic!("semantic merge must succeed");
+    };
+    let merged = SourceDocument::new(SourceFormat::Yaml, root, merged_layout);
+    let (bytes, _) = merged.render_verified().expect("merged yaml verifies");
+    let text = String::from_utf8(bytes).expect("utf8");
+    assert!(text.contains("# top feat"), "theirs comment lost:\n{text}");
+    assert!(text.contains("b: 2"), "ours key lost:\n{text}");
+
+    // Overlapping edit at the same region (ours inserts key + comment where
+    // theirs edits comment) must report a layout conflict rather than dropping
+    // theirs silently.
+    let base2 = parse(SourceFormat::Yaml, b"a: 1\n# footer base\n").expect("base2");
+    let ours2 = parse(SourceFormat::Yaml, b"a: 1\nb: 2\n# footer base\n").expect("ours2");
+    let theirs2 = parse(SourceFormat::Yaml, b"a: 1\n# footer feat\n").expect("theirs2");
+    assert!(
+        Layout::merge_three_way(base2.layout(), ours2.layout(), theirs2.layout()).is_none(),
+        "overlapping key insertion and comment edit must conflict instead of dropping theirs"
+    );
+}
+
+#[test]
+fn placeholder_debug_redacts_raw_scalar_literals() {
+    let secret = "super-secret-raw-literal-canary";
+    for (format, input) in [
+        (SourceFormat::Yaml, format!("k: '{secret}'\n")),
+        (SourceFormat::Toml, format!("k = '''{secret}'''\n")),
+        (SourceFormat::Json, format!("{{\"k\": \"{secret}\"}}\n")),
+    ] {
+        let doc = parse(format, input.as_bytes()).expect("parse");
+        let debug = format!("{doc:?}");
+        assert!(
+            !debug.contains(secret),
+            "{format} Debug output leaked raw scalar literal: {debug}"
+        );
+    }
+}

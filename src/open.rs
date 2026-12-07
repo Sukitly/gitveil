@@ -98,26 +98,12 @@ fn open_entry(
     let outcome = plan_open(local.as_ref(), &remote, baseline.as_ref());
     let final_document = match &outcome.document {
         Some(document) => {
-            let bytes = document
-                .generate()
-                .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?;
-            let written = parse(entry.format(), &bytes).map_err(|error| {
+            let (bytes, written) = document.render_verified().map_err(|error| {
                 GitveilError::new(
                     ErrorCategory::Integrity,
-                    format!("rendered plaintext does not re-parse at {path}: {error}"),
+                    format!("rendered plaintext failed verification at {path}: {error}"),
                 )
             })?;
-            let preserved = if entry.format() == crate::config::SourceFormat::Dotenv {
-                written.semantic_eq(document)
-            } else {
-                written.data_eq(document)
-            };
-            if !preserved {
-                return Err(GitveilError::new(
-                    ErrorCategory::Integrity,
-                    format!("rendered plaintext changed semantics at {path}"),
-                ));
-            }
             workspace.write_plaintext(path, &bytes)?;
             Some(written)
         }

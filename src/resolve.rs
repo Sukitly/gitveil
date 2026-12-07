@@ -8,7 +8,7 @@ use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy};
-use crate::source::{Layout, LineEnding, Node, NodePath, SourceDocument};
+use crate::source::{Layout, LineEnding, Node, NodePath, SourceDocument, SourceError, parse};
 use crate::workspace::Workspace;
 
 mod plan;
@@ -92,6 +92,7 @@ fn resolve_entry(
         None => empty_document(entry),
     };
     let ours_document = decrypt_stage(identities, ours, entry, "ours")?;
+    ensure_no_unsealed_local_edits(workspace, store, entry, &ours_document)?;
     let theirs_document = decrypt_stage(identities, theirs, entry, "theirs")?;
     match plan_merge(
         &base_document,
@@ -150,9 +151,12 @@ fn resolve_entry(
                     format!("merge result failed semantic verification at {path}"),
                 ));
             }
-            let plaintext = merged
-                .generate()
-                .map_err(|error| GitveilError::source(path, entry.format(), &error.to_string()))?;
+            let (plaintext, _) = verified.render_verified().map_err(|error| {
+                GitveilError::new(
+                    ErrorCategory::Integrity,
+                    format!("merged plaintext failed round-trip verification at {path}: {error}"),
+                )
+            })?;
             workspace.write_ciphertext(&cipher_path, &ciphertext)?;
             workspace.write_plaintext(path, &plaintext)?;
             if let Some(store) = store {
@@ -181,6 +185,48 @@ fn resolve_entry(
             Ok(ResolveOutcome::ConflictWritten(node))
         }
     }
+}
+
+fn ensure_no_unsealed_local_edits(
+    workspace: &Workspace,
+    store: Option<&BaselineStore>,
+    entry: &ResolvedManifestEntry<'_>,
+    ours: &SourceDocument,
+) -> Result<()> {
+    let path = entry.path();
+    let Some(local_bytes) = workspace.read(path)? else {
+        return Ok(());
+    };
+    let local = parse(entry.format(), &local_bytes).map_err(|error| match error {
+        SourceError::ConflictMarkers { .. } => GitveilError::new(
+            ErrorCategory::Conflict,
+            format!(
+                "{path} already contains conflict markers; finish editing and run gitveil seal"
+            ),
+        ),
+        error => GitveilError::new(
+            ErrorCategory::Conflict,
+            format!(
+                "{path} has unsealed local edits that could not be parsed ({error}); \
+                 back up or fix local changes before running gitveil resolve"
+            ),
+        ),
+    })?;
+    if local.semantic_eq(ours) {
+        return Ok(());
+    }
+    if let Some(baseline) = store.and_then(|store| store.load(path))
+        && baseline.diff_plain(&local).is_empty()
+    {
+        return Ok(());
+    }
+    Err(GitveilError::new(
+        ErrorCategory::Conflict,
+        format!(
+            "{path} has unsealed local edits; seal, discard, or back up local changes \
+             before running gitveil resolve"
+        ),
+    ))
 }
 
 fn verify_recipients_exact(
