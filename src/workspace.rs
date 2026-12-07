@@ -73,6 +73,10 @@ impl Workspace {
         })
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -102,12 +106,10 @@ impl Workspace {
         paths: &[String],
         profile: Option<&str>,
     ) -> Result<Vec<ResolvedManifestEntry<'a>>> {
+        let prefix = self.subdirectory_prefix();
         let paths = paths
             .iter()
-            .map(|path| {
-                ManagedPath::new(path)
-                    .map_err(|error| GitveilError::new(ErrorCategory::Path, error.to_string()))
-            })
+            .map(|raw| self.resolve_cli_path(raw, prefix.as_deref()))
             .collect::<Result<Vec<_>>>()?;
         let profile = profile
             .map(ProfileName::new)
@@ -119,6 +121,32 @@ impl Workspace {
             .into_iter()
             .map(|entry| self.resolve_entry(entry))
             .collect()
+    }
+
+    fn subdirectory_prefix(&self) -> Option<String> {
+        let root = self.root.canonicalize().ok()?;
+        let current = self.current.canonicalize().ok()?;
+        let relative = current.strip_prefix(&root).ok()?;
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        let text = relative.to_str()?;
+        Some(text.replace('\\', "/"))
+    }
+
+    fn resolve_cli_path(&self, raw: &str, prefix: Option<&str>) -> Result<ManagedPath> {
+        if let Some(prefix) = prefix {
+            let trimmed = raw.strip_prefix("./").unwrap_or(raw);
+            let joined = format!("{prefix}/{trimmed}");
+            if let Ok(candidate) = ManagedPath::new(&joined)
+                && self.manifest.find(&candidate).is_some()
+            {
+                return Ok(candidate);
+            }
+        }
+        let trimmed = raw.strip_prefix("./").unwrap_or(raw);
+        ManagedPath::new(trimmed)
+            .map_err(|error| GitveilError::new(ErrorCategory::Path, error.to_string()))
     }
 
     fn resolve_entry<'a>(&'a self, entry: &'a ManifestEntry) -> Result<ResolvedManifestEntry<'a>> {

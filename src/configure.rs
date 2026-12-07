@@ -119,7 +119,7 @@ pub(crate) fn initialize(
 pub(crate) fn add(
     current: &Path,
     paths: &[String],
-    format: &str,
+    format: Option<&str>,
     profile: Option<&str>,
     recipient_policy: Option<&str>,
 ) -> Result<Vec<AddOutcome>> {
@@ -133,10 +133,54 @@ pub(crate) fn add(
     )
 }
 
+/// Removes managed paths from `.gitveilrc.json` and reconciles the managed
+/// `.gitignore` block without deleting workspace plaintext or ciphertext files.
+pub(crate) fn remove(current: &Path, paths: &[String]) -> Result<Vec<ManagedPath>> {
+    let repository = mutation_repository(current)?;
+    let runtime = PrivateRuntime::open(repository.runtime_path().to_path_buf())?;
+    let _lock = acquire_lock(&runtime, LOCK_TIMEOUT)?;
+    let root = repository.root();
+
+    let (manifest_preparation, mut manifest) = load_manifest(root)?;
+    let managed_paths = paths
+        .iter()
+        .map(|path| validate_registration_path(path))
+        .collect::<Result<Vec<_>>>()?;
+    let mut removed = Vec::with_capacity(managed_paths.len());
+    for path in &managed_paths {
+        manifest
+            .remove_entry(path)
+            .map_err(|error| GitveilError::configuration(error.to_string()))?;
+        removed.push(path.clone());
+    }
+    let manifest_candidate = serialize_manifest(&manifest)?;
+    let ignore_path = ManagedPath::new(GITIGNORE_FILE_NAME)
+        .map_err(|error| GitveilError::configuration(error.to_string()))?;
+    let ignore_original = read_optional(root, &ignore_path)?;
+    let ignore_mode = file_mode(root, &ignore_path)?.unwrap_or(DEFAULT_MODE);
+    let remaining_paths = manifest_paths(&manifest);
+    let ignore_candidate = render_managed_ignore(
+        ignore_original.as_deref().unwrap_or_default(),
+        &remaining_paths,
+    )
+    .map_err(|error| GitveilError::configuration(error.to_string()))?;
+
+    crate::manifest_document::publish_if_fresh(
+        root,
+        &manifest_preparation,
+        &manifest_candidate,
+        "gitveil remove",
+    )?;
+    if read_optional(root, &ignore_path)? == ignore_original {
+        write_atomic(root, &ignore_path, &ignore_candidate, ignore_mode, true)?;
+    }
+    Ok(removed)
+}
+
 fn add_with_publication_fault<F: PublicationFault>(
     current: &Path,
     paths: &[String],
-    format: &str,
+    format: Option<&str>,
     profile: Option<&str>,
     recipient_policy: Option<&str>,
     fault: &F,
@@ -148,11 +192,11 @@ fn add_with_publication_fault<F: PublicationFault>(
 
     let (manifest_files, manifest) = load_manifest(root)?;
 
-    let (format, managed_paths, plan) =
+    let (requested_pairs, plan) =
         registration_plan(manifest, paths, format, profile, recipient_policy)?;
     let manifest_candidate = serialize_manifest(plan.manifest())?;
 
-    let existing_plaintext = validate_requested_pairs(root, &repository, &managed_paths, format)?;
+    let existing_plaintext = validate_requested_pairs(root, &repository, &requested_pairs)?;
 
     let ignore = prepare_ignore(root, &plan)?;
     publish_registration(
@@ -188,37 +232,46 @@ struct RegistrationPublication<'a> {
 fn registration_plan(
     manifest: Manifest,
     paths: &[String],
-    format: &str,
+    explicit_format: Option<&str>,
     profile: Option<&str>,
     recipient_policy: Option<&str>,
-) -> Result<(SourceFormat, Vec<ManagedPath>, RegistrationPlan)> {
-    let format = format
-        .parse::<SourceFormat>()
+) -> Result<(Vec<(ManagedPath, SourceFormat)>, RegistrationPlan)> {
+    let explicit_format = explicit_format
+        .map(str::parse::<SourceFormat>)
+        .transpose()
         .map_err(|error| GitveilError::configuration(error.to_string()))?;
     let profile = profile
         .map(ProfileName::new)
         .transpose()
         .map_err(|error| GitveilError::configuration(error.to_string()))?
         .unwrap_or_default();
-    let recipient_policy =
-        select_recipient_policy(&manifest, recipient_policy, "--recipient-policy")?;
+    let recipient_policy = select_recipient_policy(&manifest, recipient_policy, "--policy")?;
     let managed_paths = paths
         .iter()
         .map(|path| validate_registration_path(path))
         .collect::<Result<Vec<_>>>()?;
-    let requests = managed_paths
-        .iter()
-        .cloned()
-        .map(|path| RegistrationRequest {
+    let mut pairs = Vec::with_capacity(managed_paths.len());
+    let mut requests = Vec::with_capacity(managed_paths.len());
+    for path in managed_paths {
+        let format = match explicit_format {
+            Some(format) => format,
+            None => SourceFormat::infer_from_path(&path).ok_or_else(|| {
+                GitveilError::configuration(format!(
+                    "could not infer source format for {path}; pass --format dotenv|json|yaml|toml"
+                ))
+            })?,
+        };
+        pairs.push((path.clone(), format));
+        requests.push(RegistrationRequest {
             path,
             format,
             recipient_policy: recipient_policy.clone(),
             profile: profile.clone(),
-        })
-        .collect();
+        });
+    }
     let plan = plan_registration(manifest, requests)
         .map_err(|error| GitveilError::configuration(error.to_string()))?;
-    Ok((format, managed_paths, plan))
+    Ok((pairs, plan))
 }
 
 fn validate_registration_path(path: &str) -> Result<ManagedPath> {
@@ -229,23 +282,23 @@ fn validate_registration_path(path: &str) -> Result<ManagedPath> {
 fn validate_requested_pairs(
     root: &Path,
     repository: &Repository,
-    paths: &[ManagedPath],
-    format: SourceFormat,
+    pairs: &[(ManagedPath, SourceFormat)],
 ) -> Result<HashSet<ManagedPath>> {
-    let tracked = repository.tracked_paths(paths)?;
+    let paths: Vec<ManagedPath> = pairs.iter().map(|(path, _)| path.clone()).collect();
+    let tracked = repository.tracked_paths(&paths)?;
     if let Some(path) = paths.iter().find(|path| tracked.contains(*path)) {
         return Err(GitveilError::configuration(format!(
             "plaintext path {path} is tracked by Git; remove it from the index with `git rm --cached -- PATH` and retry"
         )));
     }
     let mut existing = HashSet::new();
-    for path in paths {
+    for (path, format) in pairs {
         if let Some(bytes) = read_optional(root, path)? {
-            source::parse(format, &bytes)
-                .map_err(|error| GitveilError::source(path, format, &error.to_string()))?;
+            source::parse(*format, &bytes)
+                .map_err(|error| GitveilError::source(path, *format, &error.to_string()))?;
             existing.insert(path.clone());
         }
-        validate_existing_ciphertext(root, path, format)?;
+        validate_existing_ciphertext(root, path, *format)?;
     }
     Ok(existing)
 }
@@ -574,102 +627,110 @@ mod tests {
             PublicationPoint::BeforePersist,
             PublicationPoint::BeforeDirectorySync,
         ] {
-            let root = tempfile::tempdir().expect("repository root");
-            let original = initial_manifest_bytes();
-            fs::write(root.path().join(MANIFEST_FILE_NAME), &original).expect("manifest");
-            fs::write(root.path().join(".env"), "A=1\n").expect("plaintext");
-            fs::set_permissions(root.path().join(".env"), fs::Permissions::from_mode(0o644))
-                .expect("plaintext mode");
+            assert_manifest_publication_failure_recovers(point);
+        }
+    }
 
-            let manifest = Manifest::parse(&original).expect("initial manifest");
-            let (_, _, plan) =
-                registration_plan(manifest, &[".env".to_owned()], "dotenv", None, None)
-                    .expect("registration plan");
-            let candidate = serialize_manifest(plan.manifest()).expect("candidate manifest");
-            let ignore_path = ManagedPath::new(GITIGNORE_FILE_NAME).expect("ignore path");
-            let ignore_candidate = render_managed_ignore(b"", &manifest_paths(plan.manifest()))
-                .expect("ignore candidate");
-            fs::write(root.path().join(GITIGNORE_FILE_NAME), &ignore_candidate)
-                .expect("published ignore");
-            let manifest_preparation = ManifestPreparation::new(
-                ManagedPath::new(MANIFEST_FILE_NAME).expect("manifest path"),
-                original.clone(),
-                0o644,
-            );
-            let ignore_preparation = IgnorePreparation {
-                path: ignore_path,
-                original: None,
-                candidate: ignore_candidate,
-                mode: 0o644,
-            };
-            let existing = HashSet::from([ManagedPath::new(".env").expect("plaintext path")]);
+    fn assert_manifest_publication_failure_recovers(point: PublicationPoint) {
+        let root = tempfile::tempdir().expect("repository root");
+        let original = initial_manifest_bytes();
+        fs::write(root.path().join(MANIFEST_FILE_NAME), &original).expect("manifest");
+        fs::write(root.path().join(".env"), "A=1\n").expect("plaintext");
+        fs::set_permissions(root.path().join(".env"), fs::Permissions::from_mode(0o644))
+            .expect("plaintext mode");
 
-            let publication = RegistrationPublication {
-                manifest: &manifest_preparation,
-                plan: &plan,
+        let manifest = Manifest::parse(&original).expect("initial manifest");
+        let (_, plan) =
+            registration_plan(manifest, &[".env".to_owned()], Some("dotenv"), None, None)
+                .expect("registration plan");
+        let candidate = serialize_manifest(plan.manifest()).expect("candidate manifest");
+        let ignore_path = ManagedPath::new(GITIGNORE_FILE_NAME).expect("ignore path");
+        let ignore_candidate =
+            render_managed_ignore(b"", &manifest_paths(plan.manifest())).expect("ignore candidate");
+        fs::write(root.path().join(GITIGNORE_FILE_NAME), &ignore_candidate)
+            .expect("published ignore");
+        let manifest_preparation = ManifestPreparation::new(
+            ManagedPath::new(MANIFEST_FILE_NAME).expect("manifest path"),
+            original.clone(),
+            0o644,
+        );
+        let ignore_preparation = IgnorePreparation {
+            path: ignore_path,
+            original: None,
+            candidate: ignore_candidate,
+            mode: 0o644,
+        };
+        let existing = HashSet::from([ManagedPath::new(".env").expect("plaintext path")]);
+
+        let publication = RegistrationPublication {
+            manifest: &manifest_preparation,
+            plan: &plan,
+            existing_plaintext: &existing,
+            ignore: &ignore_preparation,
+            manifest_candidate: &candidate,
+        };
+        let error = finish_registration_publication(
+            root.path(),
+            &publication,
+            &ManifestPublicationFault(point),
+        )
+        .expect_err("manifest publication must fail");
+        assert_eq!(error.category(), ErrorCategory::Io);
+        assert_eq!(
+            fs::metadata(root.path().join(".env"))
+                .expect("plaintext metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let after_failure = fs::read(root.path().join(MANIFEST_FILE_NAME)).expect("manifest");
+        assert!(
+            after_failure == original || after_failure == candidate,
+            "manifest must be old or the complete candidate"
+        );
+        assert!(
+            fs::read(root.path().join(GITIGNORE_FILE_NAME))
+                .expect("ignore")
+                .windows(b"/.env\n".len())
+                .any(|window| window == b"/.env\n")
+        );
+
+        let retry_manifest = Manifest::parse(&after_failure).expect("retry manifest");
+        let (_, retry_plan) = registration_plan(
+            retry_manifest,
+            &[".env".to_owned()],
+            Some("dotenv"),
+            None,
+            None,
+        )
+        .expect("retry plan");
+        let retry_candidate = serialize_manifest(retry_plan.manifest()).expect("retry candidate");
+        let retry_preparation = ManifestPreparation::new(
+            ManagedPath::new(MANIFEST_FILE_NAME).expect("manifest path"),
+            after_failure,
+            0o644,
+        );
+        finish_registration_publication(
+            root.path(),
+            &RegistrationPublication {
+                manifest: &retry_preparation,
+                plan: &retry_plan,
                 existing_plaintext: &existing,
                 ignore: &ignore_preparation,
-                manifest_candidate: &candidate,
-            };
-            let error = finish_registration_publication(
-                root.path(),
-                &publication,
-                &ManifestPublicationFault(point),
+                manifest_candidate: &retry_candidate,
+            },
+            &super::NoPublicationFault,
+        )
+        .expect("retry converges");
+        assert_eq!(
+            Manifest::parse(
+                &fs::read(root.path().join(MANIFEST_FILE_NAME)).expect("final manifest")
             )
-            .expect_err("manifest publication must fail");
-            assert_eq!(error.category(), ErrorCategory::Io);
-            assert_eq!(
-                fs::metadata(root.path().join(".env"))
-                    .expect("plaintext metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-            let after_failure = fs::read(root.path().join(MANIFEST_FILE_NAME)).expect("manifest");
-            assert!(
-                after_failure == original || after_failure == candidate,
-                "manifest must be old or the complete candidate"
-            );
-            assert!(
-                fs::read(root.path().join(GITIGNORE_FILE_NAME))
-                    .expect("ignore")
-                    .windows(b"/.env\n".len())
-                    .any(|window| window == b"/.env\n")
-            );
-
-            let retry_manifest = Manifest::parse(&after_failure).expect("retry manifest");
-            let (_, _, retry_plan) =
-                registration_plan(retry_manifest, &[".env".to_owned()], "dotenv", None, None)
-                    .expect("retry plan");
-            let retry_candidate =
-                serialize_manifest(retry_plan.manifest()).expect("retry candidate");
-            let retry_preparation = ManifestPreparation::new(
-                ManagedPath::new(MANIFEST_FILE_NAME).expect("manifest path"),
-                after_failure,
-                0o644,
-            );
-            finish_registration_publication(
-                root.path(),
-                &RegistrationPublication {
-                    manifest: &retry_preparation,
-                    plan: &retry_plan,
-                    existing_plaintext: &existing,
-                    ignore: &ignore_preparation,
-                    manifest_candidate: &retry_candidate,
-                },
-                &super::NoPublicationFault,
-            )
-            .expect("retry converges");
-            assert_eq!(
-                Manifest::parse(
-                    &fs::read(root.path().join(MANIFEST_FILE_NAME)).expect("final manifest")
-                )
-                .expect("final manifest")
-                .entries()
-                .len(),
-                1
-            );
-        }
+            .expect("final manifest")
+            .entries()
+            .len(),
+            1
+        );
     }
 }

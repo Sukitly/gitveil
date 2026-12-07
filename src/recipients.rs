@@ -26,7 +26,6 @@ use crate::manifest_document::{
 use crate::path::ManagedPath;
 use crate::recipient::{AgeRecipient, AgeRecipientPolicy, PolicyName};
 use crate::runtime::{PrivateRuntime, acquire_lock};
-use crate::seal::decrypt_source;
 use crate::source::SourceDocument;
 use crate::workspace::write_ciphertext_file;
 
@@ -88,6 +87,88 @@ pub(crate) fn remove(
     recipients: &[String],
 ) -> Result<AuthorizationOutcome> {
     authorize(current, policy, recipients, Direction::Remove)
+}
+
+/// Rotates the data encryption key for every aligned ciphertext under the
+/// selected policy without modifying recipient membership.
+pub(crate) fn rotate(
+    current: &Path,
+    requested_policy: Option<&str>,
+) -> Result<AuthorizationOutcome> {
+    let repository = mutation_repository(current)?;
+    let runtime = PrivateRuntime::open(repository.runtime_path().to_path_buf())?;
+    let _lock = acquire_lock(&runtime, LOCK_TIMEOUT)?;
+    let root = repository.root().to_path_buf();
+    let store = BaselineStore::new(repository.runtime_path().join("state"));
+
+    let (_manifest_preparation, manifest) = load_manifest(&root)?;
+    let policy_name = select_recipient_policy(&manifest, requested_policy, "--policy")?;
+    let policy = manifest.recipient_policy(&policy_name).ok_or_else(|| {
+        GitveilError::new(
+            ErrorCategory::Integrity,
+            "selected recipient policy disappeared from the parsed manifest",
+        )
+    })?;
+
+    let files = collect_policy_files(&root, &manifest, &policy_name)?;
+    let mut reports = files.broken;
+    let file_plans: Vec<FilePlan> = files
+        .facts
+        .iter()
+        .filter_map(|facts| {
+            let envelope = facts.envelope_recipients.as_deref()?;
+            let pending_additions = policy
+                .recipients()
+                .iter()
+                .filter(|recipient| !envelope.contains(recipient))
+                .cloned()
+                .collect();
+            let pending_removals = envelope
+                .iter()
+                .filter(|recipient| !policy.recipients().contains(recipient))
+                .cloned()
+                .collect();
+            // Rotate keeps the envelope's exact current recipient set (never
+            // silently grants or revokes recipients).
+            Some(FilePlan {
+                path: facts.path.clone(),
+                action: ConvergenceAction::Rotate,
+                target_recipients: envelope.to_vec(),
+                pending_additions,
+                pending_removals,
+            })
+        })
+        .collect();
+
+    let mut convergences = Vec::new();
+    for file_plan in &file_plans {
+        let file = files
+            .affected
+            .iter()
+            .find(|file| file.entry.path() == &file_plan.path)
+            .ok_or_else(|| {
+                GitveilError::new(
+                    ErrorCategory::Integrity,
+                    format!("rotation plan references unknown file {}", file_plan.path),
+                )
+            })?;
+        convergences.push((file, file_plan));
+    }
+
+    let engine = ConvergenceEngine {
+        current,
+        root: &root,
+        store: &store,
+        manifest: &manifest,
+        policy_name: &policy_name,
+    };
+    let manifest_disposition = engine.run(convergences, &mut reports, false, || Ok(()))?;
+    Ok(AuthorizationOutcome {
+        policy: policy_name,
+        deltas: Vec::new(),
+        manifest: manifest_disposition,
+        reports,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,7 +442,7 @@ impl ConvergenceEngine<'_> {
                     ),
                 )
             })?;
-            match decrypt_source(&identities, &file.ciphertext, &resolved) {
+            match crypto::decrypt_source(&identities, &file.ciphertext, resolved.format()) {
                 Ok(document) => ready.push((file, file_plan, resolved, document)),
                 Err(error) => failures.push(RecipientFileReport {
                     path: file.entry.path().clone(),

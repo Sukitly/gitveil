@@ -41,24 +41,13 @@ pub(super) fn resembles_envelope(input: &[u8]) -> bool {
         || input.starts_with(b"gitveil_v")
 }
 
-/// Detects Git conflict markers in a ciphertext file left behind by a merge.
-pub(crate) fn ciphertext_has_conflict_markers(input: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(input) else {
-        return false;
-    };
-    text.lines().any(|line| {
-        line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>")
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use crate::config::SourceFormat;
+    use crate::envelope::ciphertext_has_conflict_markers;
     use crate::source::{SourceDocument, parse};
 
-    use super::{
-        SealAction, ciphertext_has_conflict_markers, plan_seal, resembles_envelope, result_matches,
-    };
+    use super::{SealAction, plan_seal, resembles_envelope, result_matches};
 
     fn document(value: &str) -> SourceDocument {
         parse(SourceFormat::Dotenv, format!("A={value}\n").as_bytes()).expect("document")

@@ -310,6 +310,48 @@ impl Manifest {
         Ok(ManifestEntryAddOutcome::Added)
     }
 
+    /// Removes an existing managed entry by path, returning the removed entry.
+    pub(crate) fn remove_entry(
+        &mut self,
+        path: &ManagedPath,
+    ) -> Result<ManifestEntry, ManifestMutationError> {
+        let Some(index) = self.entries.iter().position(|entry| entry.path() == path) else {
+            return Err(ManifestMutationError::MissingEntry(path.clone()));
+        };
+        Ok(self.entries.remove(index))
+    }
+
+    /// Adds a new named recipient policy.
+    pub(crate) fn add_policy(
+        &mut self,
+        policy: AgeRecipientPolicy,
+    ) -> Result<(), ManifestMutationError> {
+        if self.recipient_policies.contains_key(policy.name()) {
+            return Err(ManifestMutationError::DuplicatePolicy(
+                policy.name().clone(),
+            ));
+        }
+        self.recipient_policies
+            .insert(policy.name().clone(), policy);
+        Ok(())
+    }
+
+    /// Removes a named recipient policy when no managed files reference it.
+    pub(crate) fn remove_policy(&mut self, name: &PolicyName) -> Result<(), ManifestMutationError> {
+        if !self.recipient_policies.contains_key(name) {
+            return Err(ManifestMutationError::MissingPolicy(name.clone()));
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.recipient_policy() == name)
+        {
+            return Err(ManifestMutationError::PolicyInUse(name.clone()));
+        }
+        self.recipient_policies.shift_remove(name);
+        Ok(())
+    }
+
     /// Replaces the recipient list of an existing policy.
     ///
     /// This is the manifest side of `gitveil recipient add`/`remove`; policy
@@ -454,6 +496,12 @@ pub(crate) enum ManifestMutationError {
     ConflictingEntry(ManagedPath),
     #[error("path {0} collides case-insensitively with an existing managed path")]
     CaseCollision(ManagedPath),
+    #[error("path {0} is not declared in {MANIFEST_FILE_NAME}")]
+    MissingEntry(ManagedPath),
+    #[error("recipient policy {0} already exists in {MANIFEST_FILE_NAME}")]
+    DuplicatePolicy(PolicyName),
+    #[error("recipient policy {0} is still referenced by one or more managed files")]
+    PolicyInUse(PolicyName),
     #[error("recipient policy {0} is not declared in {MANIFEST_FILE_NAME}")]
     MissingPolicy(PolicyName),
     #[error("invalid recipient policy {policy}: {source}")]

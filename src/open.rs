@@ -1,11 +1,11 @@
 //! `gitveil open`: ciphertext → plaintext with key-wise merging.
 
 use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
-use crate::envelope::CiphertextEnvelope;
+use crate::crypto;
+use crate::envelope::{CiphertextEnvelope, ciphertext_has_conflict_markers};
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
-use crate::seal::decrypt_source;
 use crate::source::{SourceDocument, SourceError, parse};
 use crate::workspace::Workspace;
 
@@ -63,7 +63,7 @@ fn open_entry(
             "ciphertext {cipher_path} is missing; run gitveil seal first"
         ))
     })?;
-    if crate::seal::ciphertext_has_conflict_markers(&ciphertext) {
+    if ciphertext_has_conflict_markers(&ciphertext) {
         return Err(GitveilError::new(
             ErrorCategory::Conflict,
             format!("{cipher_path} contains merge conflict markers; run gitveil resolve first"),
@@ -80,7 +80,7 @@ fn open_entry(
     }
     let identities =
         identities.map_err(|error| GitveilError::new(error.category(), error.to_string()))?;
-    let remote = decrypt_source(identities, &ciphertext, entry)?;
+    let remote = crypto::decrypt_source(identities, &ciphertext, entry.format())?;
     let local = match workspace.read(path)? {
         None => None,
         Some(bytes) => Some(parse(entry.format(), &bytes).map_err(|error| match error {

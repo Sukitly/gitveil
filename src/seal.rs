@@ -2,7 +2,7 @@
 
 use crate::baseline::{BaselineRecord, BaselineStore, CipherSummary};
 use crate::crypto;
-use crate::envelope::CiphertextEnvelope;
+use crate::envelope::{CiphertextEnvelope, ciphertext_has_conflict_markers};
 use crate::error::{ErrorCategory, GitveilError, Result};
 use crate::manifest::ResolvedManifestEntry;
 use crate::path::ManagedPath;
@@ -11,8 +11,6 @@ use crate::source::{SourceDocument, parse};
 use crate::workspace::Workspace;
 
 mod plan;
-
-pub(crate) use plan::ciphertext_has_conflict_markers;
 
 use plan::{SealAction, plan_seal, resembles_envelope, result_matches};
 
@@ -117,7 +115,7 @@ fn seal_entry(
     // never blindly rebuilds ciphertext it cannot read.
     let baseline_document = baseline_bytes
         .as_deref()
-        .map(|bytes| decrypt_source(identities, bytes, entry))
+        .map(|bytes| crypto::decrypt_source(identities, bytes, entry.format()))
         .transpose()?;
     let action = plan_seal(&desired, baseline_document.as_ref());
 
@@ -217,15 +215,6 @@ fn update_baseline(
     store.save(entry.path(), &record)
 }
 
-pub(crate) fn decrypt_source(
-    identities: &[age::pq::Identity],
-    ciphertext: &[u8],
-    entry: &ResolvedManifestEntry<'_>,
-) -> Result<SourceDocument> {
-    let (document, _, _) = crypto::decrypt(ciphertext, entry.format(), identities)?;
-    Ok(document)
-}
-
 fn verify_result(
     identities: &[age::pq::Identity],
     ciphertext: &[u8],
@@ -235,7 +224,7 @@ fn verify_result(
     let envelope = CiphertextEnvelope::parse(ciphertext, entry.format())
         .map_err(|error| GitveilError::ciphertext(entry.path(), &error.to_string()))?;
     verify_recipient_policy(&envelope, entry)?;
-    let actual = decrypt_source(identities, ciphertext, entry)?;
+    let actual = crypto::decrypt_source(identities, ciphertext, entry.format())?;
     if !result_matches(desired, &actual) {
         return Err(GitveilError::new(
             ErrorCategory::Integrity,
