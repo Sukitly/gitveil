@@ -546,7 +546,7 @@ fn git_failure(code: Option<i32>, stderr: &[u8]) -> GitveilError {
             (value.len() <= 512).then_some(value)
         })
     });
-    let detail = detail.map(|value| format!(": {value}")).unwrap_or_default();
+    let detail = detail.map_or_default(|value| format!(": {value}"));
     GitveilError::new(
         ErrorCategory::Process,
         format!(
