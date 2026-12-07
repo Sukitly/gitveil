@@ -157,6 +157,7 @@ fn recipients_rejects_legacy_x25519_identity_files() {
         b"AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ\n",
     )
     .expect("write legacy");
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).expect("chmod 600");
     let output = command_output(fixture.command().args([
         "identity",
         "recipients",
@@ -167,6 +168,34 @@ fn recipients_rejects_legacy_x25519_identity_files() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("legacy") || stderr.contains("X25519"));
     assert!(!stderr.contains("AGE-SECRET-KEY-1"));
+}
+
+#[test]
+fn recipients_rejects_overly_permissive_identity_files() {
+    let fixture = IdentityFixture::new();
+    let generated = fixture.work.path().join("loose.txt");
+    assert_success(
+        command_output(fixture.command().args([
+            "identity",
+            "generate",
+            "--output",
+            generated.to_str().expect("utf8 path"),
+        ])),
+        "generate identity",
+    );
+    fs::set_permissions(&generated, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    let output = command_output(fixture.command().args([
+        "identity",
+        "recipients",
+        "--identity",
+        generated.to_str().expect("utf8 path"),
+    ]));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("overly permissive mode") && stderr.contains("chmod 600"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

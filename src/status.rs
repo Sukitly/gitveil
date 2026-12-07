@@ -32,6 +32,8 @@ pub(crate) enum PairDataStatus {
     Unknown,
     /// Merge conflict markers or an unmerged index entry.
     Conflicted,
+    /// Conflict was resolved in the working tree; the index still awaits `git add`.
+    ResolvedPendingAdd(ManagedPath),
     PlaintextMissing,
     CiphertextMissing,
     /// Neither side of the pair exists yet.
@@ -71,6 +73,9 @@ impl fmt::Display for PairDataStatus {
             ),
             Self::Unknown => formatter.write_str("no baseline; run gitveil open to establish one"),
             Self::Conflicted => formatter.write_str("merge conflict; run gitveil resolve"),
+            Self::ResolvedPendingAdd(cipher_path) => {
+                write!(formatter, "resolved; run git add {cipher_path}")
+            }
             Self::PlaintextMissing => formatter.write_str("plaintext missing; run gitveil open"),
             Self::CiphertextMissing => formatter.write_str("ciphertext missing; run gitveil seal"),
             Self::Missing => formatter.write_str("neither file exists yet"),
@@ -202,12 +207,16 @@ fn status_entry(
         (Some(_), None) => return Ok(not_applicable(PairDataStatus::CiphertextMissing)),
         (plaintext, Some(ciphertext)) => (plaintext, ciphertext),
     };
-    if ciphertext_has_conflict_markers(&ciphertext) || unmerged.contains(&cipher_path) {
+    if ciphertext_has_conflict_markers(&ciphertext) {
         return Ok(not_applicable(PairDataStatus::Conflicted));
     }
+    let index_conflicted = unmerged.contains(&cipher_path);
     let envelope = match CiphertextEnvelope::parse(&ciphertext, entry.format()) {
         Ok(envelope) => envelope,
         Err(error) => {
+            if index_conflicted {
+                return Ok(not_applicable(PairDataStatus::Conflicted));
+            }
             return Ok(not_applicable(PairDataStatus::Corrupt(format!(
                 "{cipher_path}: {error}"
             ))));
@@ -225,6 +234,9 @@ fn status_entry(
         }
     };
     let Some(plaintext) = plaintext else {
+        if index_conflicted {
+            return Ok(PairStatus::new(PairDataStatus::Conflicted, recipients));
+        }
         return Ok(PairStatus::new(
             PairDataStatus::PlaintextMissing,
             recipients,
@@ -236,6 +248,9 @@ fn status_entry(
             return Ok(PairStatus::new(PairDataStatus::Conflicted, recipients));
         }
         Err(error) => {
+            if index_conflicted {
+                return Ok(PairStatus::new(PairDataStatus::Conflicted, recipients));
+            }
             return Ok(PairStatus::new(
                 PairDataStatus::Corrupt(format!("{}: {error}", entry.path())),
                 recipients,
@@ -248,6 +263,21 @@ fn status_entry(
     } else {
         keyless_status(&local, &summary)
     };
+    if index_conflicted {
+        let resolved_in_worktree = data == PairDataStatus::Clean
+            && workspace
+                .repository()
+                .and_then(|repo| repo.index_blob(&cipher_path, 2).ok().flatten())
+                .is_some_and(|ours| ours != ciphertext);
+        return Ok(PairStatus::new(
+            if resolved_in_worktree {
+                PairDataStatus::ResolvedPendingAdd(cipher_path)
+            } else {
+                PairDataStatus::Conflicted
+            },
+            recipients,
+        ));
+    }
     Ok(PairStatus::new(data, recipients))
 }
 

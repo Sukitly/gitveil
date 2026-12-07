@@ -148,4 +148,16 @@ fn diff_rotate_doctor_json_and_subdirectory_paths_work_without_leaking_secrets()
     let doc_warn = fixture.run_gitveil(&["doctor"]);
     assert_eq!(doc_warn.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&doc_warn.stdout).contains("permissions"));
+
+    // Loose identity file permissions trigger a `doctor` error mentioning chmod 600.
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).expect("restore env mode");
+    fs::set_permissions(fixture.identity(), fs::Permissions::from_mode(0o644))
+        .expect("loosen identity mode");
+    let doc_id_err = fixture.run_gitveil(&["doctor"]);
+    assert_eq!(doc_id_err.status.code(), Some(1));
+    let id_stdout = String::from_utf8_lossy(&doc_id_err.stdout);
+    assert!(
+        id_stdout.contains("overly permissive mode") && id_stdout.contains("chmod 600"),
+        "doctor must report overly permissive identity permissions: {id_stdout}"
+    );
 }

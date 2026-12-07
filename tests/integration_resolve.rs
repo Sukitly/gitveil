@@ -81,6 +81,19 @@ fn different_key_conflict_resolves_into_one_merged_pair() {
         &[AgeRecipient::new(fixture.recipient()).expect("recipient")]
     );
 
+    // Before `git add`, status must tell the user the conflict is resolved and
+    // awaits `git add` instead of telling them to run `gitveil resolve` again.
+    let post_resolve_status = fixture.run_gitveil(&["status"]);
+    let status_out = String::from_utf8_lossy(&post_resolve_status.stdout);
+    assert!(
+        status_out.contains("resolved; run git add secret.env.gitveil"),
+        "post-resolve status must point to git add: {status_out}"
+    );
+    assert!(
+        !status_out.contains("run gitveil resolve"),
+        "post-resolve status must not suggest running resolve again: {status_out}"
+    );
+
     // The user finishes the merge with plain git.
     assert_success(
         fixture.run_git(&["add", "secret.env.gitveil"]),

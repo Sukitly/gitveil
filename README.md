@@ -194,6 +194,17 @@ See [`docs/envelope-v2.md`](docs/envelope-v2.md) for the complete cryptographic 
 - **Confined filesystem I/O**: Descriptor-relative `NOFOLLOW` traversal prevents symlink and submodule escapes; atomic writes sync both file and parent directory; owner-only `0600`/`0700` permissions protect plaintext, identities, and `.git/gitveil/`.
 - **Read-only Git plumbing with deadlines**: Every Git subprocess runs read-only with an explicit timeout and kill/reap enforcement.
 
+## Upgrading from 0.2.0 (v1)
+
+Gitveil 1.0 uses the pure-Rust post-quantum v2 envelope format and manifest version `2`; it intentionally drops SOPS and legacy pure-X25519 (`age1...`) decryption. To upgrade an existing v1 repository:
+
+1. **Before upgrading the `gitveil` binary**, run your existing 0.2.0 `gitveil open` in every repository so all managed plaintext files are materialized locally and up to date.
+2. Note the managed paths, formats, profiles, and policies from your old `.gitveilrc.json`.
+3. Install Gitveil 1.0 and generate a post-quantum identity (`gitveil identity generate`).
+4. Remove the legacy `.gitveilrc.json`, old `*.gitveil` ciphertext files, and `.git/gitveil/` baseline directory while keeping the decrypted plaintext files intact.
+5. Re-initialize with `gitveil init --from-identity`, re-register files with `gitveil add`, and seal fresh v2 envelopes with `gitveil seal`.
+6. Commit and push the new `.gitveilrc.json`, `.gitignore`, and `*.gitveil` files. `gitveil verify` recognizes historical v1 SOPS ciphertext blobs read-only so history scans continue to pass after upgrade (and you can also scope scans with `gitveil verify --range <migration-commit>..HEAD`).
+
 ## Development
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/getting-started.md`](docs/getting-started.md).

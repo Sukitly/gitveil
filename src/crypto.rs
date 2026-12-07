@@ -6,6 +6,7 @@
 //! - Leaf and layout encryption: `XChaCha20-Poly1305` (256-bit key, 192-bit random nonce)
 //! - Whole-envelope integrity: `HMAC-SHA256` with constant-time verification
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
@@ -448,27 +449,34 @@ fn unwrap_data_key(
             "no post-quantum age identity is available; set GITVEIL_IDENTITY_FILE or run `gitveil identity generate`",
         ));
     }
-    let identity_refs: Vec<&dyn age::Identity> = identities
-        .iter()
-        .map(|identity| identity as &dyn age::Identity)
-        .collect();
+    let mut by_recipient: BTreeMap<String, Vec<&dyn age::Identity>> = BTreeMap::new();
+    for identity in identities {
+        let public_key = AgeRecipient::from_pq(&identity.to_public());
+        by_recipient
+            .entry(public_key.as_str().to_owned())
+            .or_default()
+            .push(identity as &dyn age::Identity);
+    }
     let mut saw_corrupt_block = false;
     for entry in recipients {
+        let Some(matching_identities) = by_recipient.get(entry.recipient().as_str()) else {
+            continue;
+        };
         let reader = age::armor::ArmoredReader::new(entry.wrapped_key().as_bytes());
         let Ok(decryptor) = age::Decryptor::new(reader) else {
             saw_corrupt_block = true;
             continue;
         };
-        let mut decrypted_reader = match decryptor.decrypt(identity_refs.iter().copied()) {
-            Ok(reader) => reader,
-            Err(age::DecryptError::NoMatchingKeys) => continue,
-            Err(_) => {
-                saw_corrupt_block = true;
-                continue;
-            }
+        let Ok(decrypted_reader) = decryptor.decrypt(matching_identities.iter().copied()) else {
+            saw_corrupt_block = true;
+            continue;
         };
-        let mut payload = Vec::with_capacity(WRAPPED_PAYLOAD_BYTES);
-        if decrypted_reader.read_to_end(&mut payload).is_err() {
+        let mut payload = Vec::with_capacity(WRAPPED_PAYLOAD_BYTES + 1);
+        if decrypted_reader
+            .take((WRAPPED_PAYLOAD_BYTES + 1) as u64)
+            .read_to_end(&mut payload)
+            .is_err()
+        {
             payload.zeroize();
             return Err(GitveilError::new(
                 ErrorCategory::Integrity,
@@ -626,5 +634,23 @@ mod tests {
         let tampered = serde_json::to_vec_pretty(&json).expect("serialize");
         let err = decrypt(&tampered, SourceFormat::Dotenv, &[id]).expect_err("must fail MAC");
         assert_eq!(err.category(), ErrorCategory::Integrity);
+    }
+
+    #[test]
+    fn leaf_bucket_padding_hides_short_scalar_types_and_exact_lengths() {
+        let (_id, recipient) = keypair();
+        let doc = parse(
+            SourceFormat::Json,
+            b"{\"empty\":\"\",\"flag\":true,\"nothing\":null,\"short\":\"abc\",\"num\":42}\n",
+        )
+        .expect("doc");
+        let ct = encrypt_new(&doc, &policy(vec![recipient])).expect("encrypt");
+        let env = CiphertextEnvelope::parse(&ct, SourceFormat::Json).expect("env");
+        let lengths: Vec<usize> = env.leaf_ciphertexts().values().map(String::len).collect();
+        assert_eq!(lengths.len(), 5);
+        assert!(
+            lengths.iter().all(|&len| len == lengths[0]),
+            "short scalars of different types must pad to identical ciphertext lengths: {lengths:?}"
+        );
     }
 }

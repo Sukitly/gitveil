@@ -131,3 +131,45 @@ fn range_restricts_the_scan_and_rejects_flag_injection() {
     let invalid = fixture.run_gitveil(&["verify", "--range=--all"]);
     assert_eq!(invalid.status.code(), Some(1), "flags are not ranges");
 }
+
+#[test]
+fn legacy_v1_sops_ciphertext_in_history_is_not_flagged_after_upgrade() {
+    let fixture = GitFixture::new();
+    fixture.initialize();
+    let legacy_sops_dotenv = "\
+API_KEY=ENC[AES256_GCM,data:ZmFrZQ==,iv:MTIzNDU2Nzg5MDEyMzQ1Ng==,tag:YWJjZGVmZ2hpamtsbW5vcA==,type:str]
+sops_lastmodified=2026-01-01T00:00:00Z
+sops_mac=ENC[AES256_GCM,data:bWFj,iv:MTIzNDU2Nzg5MDEyMzQ1Ng==,tag:YWJjZGVmZ2hpamtsbW5vcA==,type:str]
+sops_version=3.12.2
+";
+    // Commit legacy v1 SOPS ciphertext in history, then upgrade to v2 ciphertext.
+    fs::write(
+        fixture.root().join("secret.env.gitveil"),
+        legacy_sops_dotenv,
+    )
+    .expect("legacy");
+    assert_success(
+        fixture.run_git(&["add", "-f", "secret.env.gitveil"]),
+        "stage legacy",
+    );
+    assert_success(
+        fixture.run_git(&["commit", "-qm", "legacy v1 sops ciphertext"]),
+        "commit legacy",
+    );
+    fs::write(fixture.root().join("secret.env"), "API_KEY=v2-secret\n").expect("plaintext");
+    fs::remove_file(fixture.root().join("secret.env.gitveil")).expect("remove legacy");
+    assert_success(fixture.run_gitveil(&["seal"]), "seal v2");
+    assert_success(fixture.run_git(&["add", "secret.env.gitveil"]), "stage v2");
+    assert_success(
+        fixture.run_git(&["commit", "-qm", "upgrade to v2"]),
+        "commit v2",
+    );
+
+    let verified = fixture.run_gitveil(&["verify"]);
+    assert_eq!(
+        verified.status.code(),
+        Some(0),
+        "verify must accept historical legacy v1 SOPS blobs after upgrade; stderr: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+}

@@ -204,7 +204,7 @@ fn seal_creates_a_valid_envelope_without_plaintext_and_is_idempotent() {
 }
 
 #[test]
-fn seal_uses_manifest_recipients_without_a_repository_sops_config() {
+fn seal_uses_manifest_recipients_for_multiple_identities() {
     let fixture = GitFixture::new();
     fixture.initialize();
     let standalone_identities = tempfile::tempdir().expect("standalone identities");
@@ -219,7 +219,6 @@ fn seal_uses_manifest_recipients_without_a_repository_sops_config() {
     write(&fixture, "secret.env", "A=one\n");
 
     assert_success(fixture.run_gitveil(&["seal"]), "seal with two recipients");
-    assert!(!fixture.root().join(".sops.yaml").exists());
     let ciphertext = read(&fixture, "secret.env.gitveil");
     let envelope =
         CiphertextEnvelope::parse(&ciphertext, SourceFormat::Dotenv).expect("valid envelope");
@@ -245,25 +244,6 @@ fn seal_uses_manifest_recipients_without_a_repository_sops_config() {
     let unchanged = assert_success(fixture.run_gitveil(&["seal"]), "recipient order only");
     assert!(String::from_utf8_lossy(&unchanged.stdout).contains("unchanged"));
     assert_eq!(read(&fixture, "secret.env.gitveil"), ciphertext);
-}
-
-#[test]
-fn repository_sops_config_is_ignored_even_when_it_is_invalid() {
-    let fixture = GitFixture::new();
-    fixture.initialize();
-    write(&fixture, ".sops.yaml", "this: [is not valid YAML\n");
-    write(&fixture, "secret.env", "A=one\n");
-
-    assert_success(
-        fixture.run_gitveil(&["seal"]),
-        "seal ignores repository config",
-    );
-    fs::remove_file(fixture.root().join("secret.env")).expect("remove plaintext");
-    assert_success(
-        fixture.run_gitveil(&["open"]),
-        "open ignores repository config",
-    );
-    assert_eq!(read(&fixture, "secret.env"), b"A=one\n");
 }
 
 #[test]

@@ -24,6 +24,7 @@ pub enum ErrorCategory {
     Protocol,
     Conflict,
     Io,
+    Internal,
 }
 
 #[derive(Debug, Error)]
