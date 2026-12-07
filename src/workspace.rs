@@ -308,12 +308,28 @@ impl Workspace {
         document: &SourceDocument,
         envelope_bytes: &[u8],
     ) -> Result<()> {
+        self.record_baseline_with_conflict(path, document, envelope_bytes, None)
+    }
+
+    /// Records a synchronized baseline while optionally retaining a
+    /// `pending_conflict` digest (used when `seal` preserves `ours` verbatim
+    /// before `git add` clears the unmerged index entry).
+    pub(crate) fn record_baseline_with_conflict(
+        &self,
+        path: &ManagedPath,
+        document: &SourceDocument,
+        envelope_bytes: &[u8],
+        pending_conflict: Option<String>,
+    ) -> Result<()> {
         let Some(store) = self.baseline_store() else {
             return Ok(());
         };
         let salt = BaselineStore::fresh_salt();
-        let record = BaselineRecord::capture(document, envelope_bytes, salt)
+        let mut record = BaselineRecord::capture(document, envelope_bytes, salt)
             .map_err(|error| GitveilError::new(ErrorCategory::Integrity, error.to_string()))?;
+        if let Some(theirs_sha256) = pending_conflict {
+            record = record.with_pending_conflict(theirs_sha256);
+        }
         store.save(path, &record)
     }
 
@@ -326,14 +342,12 @@ impl Workspace {
         ours_bytes: &[u8],
         theirs_bytes: &[u8],
     ) -> Result<()> {
-        let Some(store) = self.baseline_store() else {
-            return Ok(());
-        };
-        let salt = BaselineStore::fresh_salt();
-        let record = BaselineRecord::capture(ours_doc, ours_bytes, salt)
-            .map_err(|error| GitveilError::new(ErrorCategory::Integrity, error.to_string()))?
-            .with_pending_conflict(sha256_hex(theirs_bytes));
-        store.save(path, &record)
+        self.record_baseline_with_conflict(
+            path,
+            ours_doc,
+            ours_bytes,
+            Some(sha256_hex(theirs_bytes)),
+        )
     }
 
     /// Decrypts the recorded baseline envelope into its `SourceDocument`, if

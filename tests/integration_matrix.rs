@@ -503,6 +503,12 @@ fn verify_conflict_resolve_keeping_ours(
         conflict_repo.gv(&conflict_repo.bob, &["seal"]),
         "seal after keeping ours",
     );
+    let st_post_seal = conflict_repo.gv(&conflict_repo.bob, &["status"]);
+    assert!(
+        String::from_utf8_lossy(&st_post_seal.stdout).contains("git add"),
+        "{fmt} status after sealing kept-ours must still guide git add, not loop back to resolve: {}",
+        String::from_utf8_lossy(&st_post_seal.stdout)
+    );
     run_git(
         &conflict_repo.bob,
         &conflict_repo.home,

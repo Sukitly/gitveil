@@ -138,7 +138,16 @@ fn seal_entry(
                     "seal plan disagrees with baseline presence",
                 )
             })?;
-            workspace.record_baseline(path, &desired, bytes)?;
+            let preserved_conflict = unmerged
+                .contains(&cipher_path)
+                .then(|| {
+                    workspace
+                        .baseline_store()
+                        .and_then(|store| store.load(path))
+                        .and_then(|record| record.pending_conflict().map(str::to_owned))
+                })
+                .flatten();
+            workspace.record_baseline_with_conflict(path, &desired, bytes, preserved_conflict)?;
             return Ok(SealOutcome::Unchanged);
         }
         SealAction::EditExisting => {
